@@ -10,7 +10,7 @@ use std::{env, fs};
 use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
 const GB: u64 = 1 << 30;
-const USAGE: &str = "usage: diskguard <install [--no-service] | watch | status | resume | hook>
+const USAGE: &str = "usage: fullstop <install [--no-service] | watch | status | resume | hook>
 
   install  Sets up everything: starts the daemon and registers the hook in each agent.
   watch    Daemon. Freezes the child processes of agents when free space is low.
@@ -19,11 +19,11 @@ const USAGE: &str = "usage: diskguard <install [--no-service] | watch | status |
   hook     Pre-tool hook for agent harnesses. Blocks commands while space is low.
 
 environment:
-  DISKGUARD_MIN_FREE_GB    freeze below this free space (default 10)
-  DISKGUARD_RESUME_GB      resume at this free space (default: minimum + 2)
-  DISKGUARD_INTERVAL_SECS  poll interval of the daemon (default 5)
-  DISKGUARD_PATH           a path on the disk to guard (default: home directory)
-  DISKGUARD_AGENTS         comma-separated agent process names";
+  FULLSTOP_MIN_FREE_GB    freeze below this free space (default 10)
+  FULLSTOP_RESUME_GB      resume at this free space (default: minimum + 2)
+  FULLSTOP_INTERVAL_SECS  poll interval of the daemon (default 5)
+  FULLSTOP_PATH           a path on the disk to guard (default: home directory)
+  FULLSTOP_AGENTS         comma-separated agent process names";
 
 struct Cfg {
     min_free: u64,
@@ -42,13 +42,13 @@ fn home() -> PathBuf {
 }
 
 fn cfg() -> Cfg {
-    let min = env_num("DISKGUARD_MIN_FREE_GB", 10.0);
-    let agents = env::var("DISKGUARD_AGENTS").unwrap_or_else(|_| DEFAULT_AGENTS.into());
+    let min = env_num("FULLSTOP_MIN_FREE_GB", 10.0);
+    let agents = env::var("FULLSTOP_AGENTS").unwrap_or_else(|_| DEFAULT_AGENTS.into());
     Cfg {
         min_free: (min * GB as f64) as u64,
-        resume: (env_num("DISKGUARD_RESUME_GB", min + 2.0) * GB as f64) as u64,
-        interval: Duration::from_secs_f64(env_num("DISKGUARD_INTERVAL_SECS", 5.0).max(0.1)),
-        path: env::var_os("DISKGUARD_PATH").map(PathBuf::from).unwrap_or_else(home),
+        resume: (env_num("FULLSTOP_RESUME_GB", min + 2.0) * GB as f64) as u64,
+        interval: Duration::from_secs_f64(env_num("FULLSTOP_INTERVAL_SECS", 5.0).max(0.1)),
+        path: env::var_os("FULLSTOP_PATH").map(PathBuf::from).unwrap_or_else(home),
         agents: agents.split(',').map(|a| a.trim().to_lowercase()).filter(|a| !a.is_empty()).collect(),
     }
 }
@@ -56,7 +56,7 @@ fn cfg() -> Cfg {
 fn free(cfg: &Cfg) -> u64 {
     // Fail open: if the disk cannot be read, do not freeze or block anything.
     fs4::available_space(&cfg.path).unwrap_or_else(|e| {
-        eprintln!("diskguard: cannot read free space of {}: {e}", cfg.path.display());
+        eprintln!("fullstop: cannot read free space of {}: {e}", cfg.path.display());
         u64::MAX
     })
 }
@@ -94,7 +94,7 @@ fn is_agent(p: &Proc, agents: &[String]) -> bool {
         || (RUNTIMES.contains(&name.as_str()) && p.cmd.get(1).is_some_and(|script| agents.contains(&stem(script))))
 }
 
-/// All descendants of agent processes. Agents and diskguard are not included,
+/// All descendants of agent processes. Agents and fullstop are not included,
 /// because the agent must stay alive to do the cleanup.
 fn targets(procs: &[Proc], agents: &[String]) -> Vec<u32> {
     let mut children: HashMap<u32, Vec<&Proc>> = HashMap::new();
@@ -110,7 +110,7 @@ fn targets(procs: &[Proc], agents: &[String]) -> Vec<u32> {
         if !seen.insert(p.pid) {
             continue;
         }
-        if !is_agent(p, agents) && stem(&p.name) != "diskguard" {
+        if !is_agent(p, agents) && stem(&p.name) != "fullstop" {
             out.push(p.pid);
         }
         stack.extend(children.get(&p.pid).into_iter().flatten());
@@ -137,7 +137,7 @@ fn snapshot() -> Vec<Proc> {
 
 fn watch(cfg: &Cfg) -> ! {
     eprintln!(
-        "diskguard: watching {} (freeze below {}, resume at {})",
+        "fullstop: watching {} (freeze below {}, resume at {})",
         cfg.path.display(),
         gb(cfg.min_free),
         gb(cfg.resume)
@@ -152,14 +152,14 @@ fn watch(cfg: &Cfg) -> ! {
             None if free < cfg.min_free => {
                 let pids = targets(&snapshot(), &cfg.agents);
                 let ok = pids.iter().filter(|&&pid| freeze::set_frozen(pid, true)).count();
-                eprintln!("diskguard: {} free, froze {ok} of {} processes", gb(free), pids.len());
+                eprintln!("fullstop: {} free, froze {ok} of {} processes", gb(free), pids.len());
                 frozen = Some(pids);
             }
             Some(pids) if free >= cfg.resume => {
                 for &pid in pids {
                     freeze::set_frozen(pid, false);
                 }
-                eprintln!("diskguard: {} free, resumed {} processes", gb(free), pids.len());
+                eprintln!("fullstop: {} free, resumed {} processes", gb(free), pids.len());
                 frozen = None;
             }
             _ => {}
@@ -173,7 +173,7 @@ fn resume(cfg: &Cfg) {
     for &pid in &pids {
         freeze::set_frozen(pid, false);
     }
-    println!("diskguard: resumed {} processes", pids.len());
+    println!("fullstop: resumed {} processes", pids.len());
 }
 
 // ---------- suggestions ----------
@@ -243,10 +243,10 @@ fn suggestions() -> Vec<(u64, PathBuf)> {
 fn status_text(cfg: &Cfg, free: u64) -> String {
     let path = cfg.path.display();
     if free >= cfg.min_free {
-        return format!("diskguard: OK. {} free on {path} (minimum {}).", gb(free), gb(cfg.min_free));
+        return format!("fullstop: OK. {} free on {path} (minimum {}).", gb(free), gb(cfg.min_free));
     }
     let mut text = format!(
-        "diskguard: LOW DISK. {} free on {path} (minimum {}).\n\
+        "fullstop: LOW DISK. {} free on {path} (minimum {}).\n\
          Running commands are frozen. New commands are blocked, except commands that delete files.\n\
          Delete files until {} is free. Work then continues automatically.\n\
          Suggested deletions (caches and build output, largest first):\n",
@@ -264,7 +264,7 @@ fn status_text(cfg: &Cfg, free: u64) -> String {
 
 /// Commands that stay permitted while the disk is low.
 const CLEANUP: [&str; 22] = [
-    "rm", "rmdir", "del", "rd", "remove-item", "ls", "dir", "du", "df", "diskguard",
+    "rm", "rmdir", "del", "rd", "remove-item", "ls", "dir", "du", "df", "fullstop",
     "docker system prune", "docker image prune", "docker builder prune", "docker volume prune",
     "git clean", "git worktree remove", "git worktree prune", "cargo clean",
     "npm cache clean", "pnpm store prune", "yarn cache clean", "go clean",
@@ -323,7 +323,7 @@ fn main() -> ExitCode {
         Some("hook") => return hook(&cfg),
         Some("install") => {
             if let Err(error) = install::install(!args.contains(&"--no-service".to_string())) {
-                eprintln!("diskguard: {error}");
+                eprintln!("fullstop: {error}");
                 return ExitCode::FAILURE;
             }
         }
@@ -350,7 +350,7 @@ mod tests {
             proc(10, 1, "claude", &[]),
             proc(11, 10, "zsh", &[]),
             proc(12, 11, "cargo", &[]),
-            proc(13, 10, "diskguard", &["diskguard", "hook"]),
+            proc(13, 10, "fullstop", &["fullstop", "hook"]),
             proc(14, 11, "claude", &[]), // nested agent: skipped, children frozen
             proc(15, 14, "npm", &[]),
             proc(20, 1, "node", &["node", "/opt/homebrew/bin/gemini"]),
@@ -365,7 +365,7 @@ mod tests {
 
     #[test]
     fn permits_only_plain_cleanup_commands() {
-        for ok in ["rm -rf node_modules", "/bin/rm -rf x", "cargo clean", "docker system prune -af", "diskguard status"] {
+        for ok in ["rm -rf node_modules", "/bin/rm -rf x", "cargo clean", "docker system prune -af", "fullstop status"] {
             assert!(is_cleanup(ok), "{ok}");
         }
         for bad in ["npm install", "rm -rf x && npm install", "cargo build", "docker run x", "echo $(rm x)"] {

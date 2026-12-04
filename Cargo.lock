@@ -9,16 +9,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
 
 [[package]]
-name = "diskguard"
-version = "0.1.0"
-dependencies = [
- "fs4",
- "libc",
- "serde_json",
- "sysinfo",
-]
-
-[[package]]
 name = "equivalent"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -48,6 +38,16 @@ checksum = "77ef21c1191fc66f6f0b6d38ce4b22d589e42980abb4e27bb6c94e4ff4076d5a"
 dependencies = [
  "rustix",
  "windows-sys 0.101.0",
+]
+
+[[package]]
+name = "fullstop"
+version = "0.1.0"
+dependencies = [
+ "fs4",
+ "libc",
+ "serde_json",
+ "sysinfo",
 ]
 
 [[package]]

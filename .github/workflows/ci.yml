@@ -13,7 +13,7 @@ jobs:
       - run: cargo build --release
       - uses: actions/upload-artifact@v4
         with:
-          name: diskguard-${{ matrix.os }}
+          name: fullstop-${{ matrix.os }}
           path: |
-            target/release/diskguard
-            target/release/diskguard.exe
+            target/release/fullstop
+            target/release/fullstop.exe

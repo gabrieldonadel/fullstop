@@ -2,9 +2,9 @@
 // Not tested against a live OpenCode. The V2 plugin API needs a port.
 import { spawnSync } from "node:child_process"
 
-export const Diskguard = async () => ({
+export const Fullstop = async () => ({
   "tool.execute.before": async (input, output) => {
-    const hook = spawnSync("diskguard", ["hook"], {
+    const hook = spawnSync("fullstop", ["hook"], {
       input: JSON.stringify({ tool_name: input.tool, tool_input: output.args }),
       encoding: "utf8",
     })

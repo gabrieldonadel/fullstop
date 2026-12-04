@@ -1,4 +1,4 @@
-//! `diskguard install`: starts the daemon as a service and registers the hook
+//! `fullstop install`: starts the daemon as a service and registers the hook
 //! in each agent harness that is present on this machine. Safe to run again.
 
 use serde_json::{Value, json};
@@ -6,13 +6,13 @@ use std::path::Path;
 use std::process::Command;
 use std::{env, fs};
 
-const RULE: &str = "\n## diskguard\n\n\
-If a command hangs, times out, or is blocked by diskguard, run `diskguard status`.\n\
+const RULE: &str = "\n## fullstop\n\n\
+If a command hangs, times out, or is blocked by fullstop, run `fullstop status`.\n\
 If it reports LOW DISK, delete the suggested paths, then try the command again.\n";
-const OPENCODE_PLUGIN: &str = include_str!("../contrib/opencode-diskguard.js");
+const OPENCODE_PLUGIN: &str = include_str!("../contrib/opencode-fullstop.js");
 
 pub fn install(with_service: bool) -> Result<(), String> {
-    let exe = env::current_exe().map_err(|e| format!("cannot find the diskguard binary: {e}"))?;
+    let exe = env::current_exe().map_err(|e| format!("cannot find the fullstop binary: {e}"))?;
     let home = crate::home();
     // ponytail: forward slashes, because Claude Code on Windows runs hooks in Git Bash.
     // A path with spaces is quoted, which PowerShell hosts do not run. Add a
@@ -42,10 +42,10 @@ pub fn install(with_service: bool) -> Result<(), String> {
             ".gemini",
             "settings.json",
             "BeforeTool",
-            nested(Some("run_shell_command"), json!({"name": "diskguard", "timeout": 5000})),
+            nested(Some("run_shell_command"), json!({"name": "fullstop", "timeout": 5000})),
             Some("GEMINI.md"),
         ),
-        ("Grok Build", ".grok", "hooks/diskguard.json", "PreToolUse", nested(Some("Bash"), json!({"timeout": 15})), None),
+        ("Grok Build", ".grok", "hooks/fullstop.json", "PreToolUse", nested(Some("Bash"), json!({"timeout": 15})), None),
         ("Cursor", ".cursor", "hooks.json", "preToolUse", json!({"command": hook, "matcher": "Shell"}), None),
     ];
     for (name, dir, file, event, entry, rules) in harnesses {
@@ -65,8 +65,8 @@ pub fn install(with_service: bool) -> Result<(), String> {
 
     let opencode = home.join(".config/opencode");
     if opencode.is_dir() {
-        let plugin = OPENCODE_PLUGIN.replace("spawnSync(\"diskguard\"", &format!("spawnSync({}", json!(path)));
-        let result = write(&opencode.join("plugins/diskguard.js"), &plugin)
+        let plugin = OPENCODE_PLUGIN.replace("spawnSync(\"fullstop\"", &format!("spawnSync({}", json!(path)));
+        let result = write(&opencode.join("plugins/fullstop.js"), &plugin)
             .and_then(|()| add_rule(&opencode.join("AGENTS.md")))
             .map(|()| "plugin installed (not tested with a live OpenCode)".into());
         report("OpenCode", result);
@@ -75,7 +75,7 @@ pub fn install(with_service: bool) -> Result<(), String> {
     }
 
     if home.join(".codex").is_dir() {
-        println!("\nCodex CLI: run /hooks one time in Codex and approve the diskguard hook.");
+        println!("\nCodex CLI: run /hooks one time in Codex and approve the fullstop hook.");
     }
     println!("Restart agents that are running, so that they load the hook.");
     Ok(())
@@ -97,7 +97,7 @@ fn write(path: &Path, content: &str) -> Result<(), String> {
 
 /// Adds the hook entry to a JSON settings file and keeps all other settings.
 fn add_hook(path: &Path, event: &str, entry: Value) -> Result<&'static str, String> {
-    let bad = || format!("{} has a structure that diskguard does not know. File not changed", path.display());
+    let bad = || format!("{} has a structure that fullstop does not know. File not changed", path.display());
     let mut root: Value = match fs::read_to_string(path) {
         Ok(text) if !text.trim().is_empty() => serde_json::from_str(&text)
             .map_err(|e| format!("cannot parse {}: {e}. File not changed", path.display()))?,
@@ -109,12 +109,12 @@ fn add_hook(path: &Path, event: &str, entry: Value) -> Result<&'static str, Stri
     }
     let hooks = object.entry("hooks").or_insert_with(|| json!({})).as_object_mut().ok_or_else(bad)?;
     let list = hooks.entry(event).or_insert_with(|| json!([])).as_array_mut().ok_or_else(bad)?;
-    if list.iter().any(|e| e.to_string().contains("diskguard")) {
+    if list.iter().any(|e| e.to_string().contains("fullstop")) {
         return Ok("hook already registered");
     }
     list.push(entry);
     if path.exists() {
-        let backup = format!("{}.diskguard-bak", path.display());
+        let backup = format!("{}.fullstop-bak", path.display());
         fs::copy(path, &backup).map_err(|e| format!("cannot write the backup {backup}: {e}. File not changed"))?;
     }
     write(path, &(serde_json::to_string_pretty(&root).unwrap() + "\n"))?;
@@ -123,7 +123,7 @@ fn add_hook(path: &Path, event: &str, entry: Value) -> Result<&'static str, Stri
 
 fn add_rule(path: &Path) -> Result<(), String> {
     let text = fs::read_to_string(path).unwrap_or_default();
-    if text.contains("diskguard status") {
+    if text.contains("fullstop status") {
         return Ok(());
     }
     write(path, &(text + RULE))
@@ -141,7 +141,7 @@ fn install_service(exe: &Path, home: &Path) -> Result<(), String> {
     let exe = exe.display().to_string();
     let manual = |e: String| format!("{e}. Start it by hand: `{exe} watch`");
     if cfg!(target_os = "macos") {
-        let plist = home.join("Library/LaunchAgents/dev.diskguard.plist");
+        let plist = home.join("Library/LaunchAgents/dev.fullstop.plist");
         let xml_exe = exe.replace('&', "&amp;").replace('<', "&lt;");
         write(
             &plist,
@@ -149,7 +149,7 @@ fn install_service(exe: &Path, home: &Path) -> Result<(), String> {
                 r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
-  <key>Label</key><string>dev.diskguard</string>
+  <key>Label</key><string>dev.fullstop</string>
   <key>ProgramArguments</key><array><string>{xml_exe}</string><string>watch</string></array>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
@@ -164,18 +164,18 @@ fn install_service(exe: &Path, home: &Path) -> Result<(), String> {
         // ponytail: schtasks stops a task after 72 hours by default. Register the
         // task from XML with ExecutionTimeLimit PT0S if machines stay up longer.
         let action = format!("\"{exe}\" watch");
-        run("schtasks", &["/Create", "/F", "/TN", "diskguard", "/SC", "ONLOGON", "/TR", &action])
-            .and_then(|()| run("schtasks", &["/Run", "/TN", "diskguard"]))
+        run("schtasks", &["/Create", "/F", "/TN", "fullstop", "/SC", "ONLOGON", "/TR", &action])
+            .and_then(|()| run("schtasks", &["/Run", "/TN", "fullstop"]))
             .map_err(manual)
     } else {
         let unit = format!(
-            "[Unit]\nDescription=diskguard\n\n[Service]\nExecStart=\"{exe}\" watch\nExecStopPost=\"{exe}\" resume\n\
+            "[Unit]\nDescription=fullstop\n\n[Service]\nExecStart=\"{exe}\" watch\nExecStopPost=\"{exe}\" resume\n\
              Restart=always\n\n[Install]\nWantedBy=default.target\n"
         );
-        write(&home.join(".config/systemd/user/diskguard.service"), &unit)?;
+        write(&home.join(".config/systemd/user/fullstop.service"), &unit)?;
         run("systemctl", &["--user", "daemon-reload"])
-            .and_then(|()| run("systemctl", &["--user", "enable", "diskguard"]))
-            .and_then(|()| run("systemctl", &["--user", "restart", "diskguard"]))
+            .and_then(|()| run("systemctl", &["--user", "enable", "fullstop"]))
+            .and_then(|()| run("systemctl", &["--user", "restart", "fullstop"]))
             .map_err(manual)?;
         // Headless machines: keep the user service alive with no login session.
         let _ = run("loginctl", &["enable-linger"]);
@@ -189,10 +189,10 @@ mod tests {
 
     #[test]
     fn add_hook_keeps_settings_and_runs_one_time() {
-        let dir = env::temp_dir().join(format!("diskguard-test-{}", std::process::id()));
+        let dir = env::temp_dir().join(format!("fullstop-test-{}", std::process::id()));
         let file = dir.join("settings.json");
         write(&file, r#"{"model": "x", "hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": []}]}}"#).unwrap();
-        let entry = json!({"matcher": "*", "hooks": [{"type": "command", "command": "/bin/diskguard hook"}]});
+        let entry = json!({"matcher": "*", "hooks": [{"type": "command", "command": "/bin/fullstop hook"}]});
 
         assert_eq!(add_hook(&file, "PreToolUse", entry.clone()), Ok("hook registered"));
         assert_eq!(add_hook(&file, "PreToolUse", entry), Ok("hook already registered"));
