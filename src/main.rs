@@ -380,6 +380,7 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         }
+        Some("--version") => println!("fullstop {}", env!("CARGO_PKG_VERSION")),
         Some("uninstall") => {
             install::uninstall();
             resume(&cfg);

@@ -1,0 +1,68 @@
+name: release
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: write
+env:
+  GH_TOKEN: ${{ github.token }}
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-musl, asset: fullstop-linux-x86_64 }
+          - { os: ubuntu-latest, target: aarch64-unknown-linux-musl, asset: fullstop-linux-aarch64 }
+          - { os: macos-latest, target: aarch64-apple-darwin, asset: fullstop-macos-aarch64 }
+          - { os: macos-latest, target: x86_64-apple-darwin, asset: fullstop-macos-x86_64 }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, asset: fullstop-windows-x86_64.exe }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup target add ${{ matrix.target }}
+      - if: matrix.os == 'ubuntu-latest'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools gcc-aarch64-linux-gnu
+      - run: cargo build --release --target ${{ matrix.target }}
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: aarch64-linux-gnu-gcc
+      - shell: bash
+        run: |
+          src="target/${{ matrix.target }}/release/fullstop"
+          if [ -f "$src.exe" ]; then src="$src.exe"; fi
+          cp "$src" "${{ matrix.asset }}"
+          gh release create "$GITHUB_REF_NAME" --generate-notes || true  # another job made it
+          gh release upload "$GITHUB_REF_NAME" "${{ matrix.asset }}" --clobber
+
+  # Runs the real install script on each operating system, then uninstalls.
+  verify:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - shell: bash
+        run: mkdir -p ~/.claude ~/.codex
+      - if: runner.os != 'Windows'
+        run: |
+          sh install.sh
+          ~/.local/bin/fullstop --version
+          ~/.local/bin/fullstop status
+          sleep 3
+          pgrep -fl 'fullstop watch'
+          cat ~/.claude/settings.json ~/.claude/CLAUDE.md
+          ~/.local/bin/fullstop uninstall
+          ! pgrep -fl 'fullstop watch'
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          ./install.ps1
+          $exe = "$env:LOCALAPPDATA\fullstop\fullstop.exe"
+          & $exe --version
+          & $exe status
+          Start-Sleep 3
+          Get-Process fullstop
+          Get-Content "$HOME\.claude\settings.json"
+          & $exe uninstall

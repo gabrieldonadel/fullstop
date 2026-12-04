@@ -13,10 +13,27 @@ It never deletes files. The agent decides.
 
 ## Install
 
-```sh
-cargo install --git https://github.com/gabrieldonadel/fullstop
-fullstop install
+Paste this into your coding agent:
+
+```text
+Install fullstop by following https://github.com/gabrieldonadel/fullstop/blob/main/skills/install-fullstop/SKILL.md
 ```
+
+Or run the installer yourself. It needs no sudo and no Rust.
+
+```sh
+# Linux and macOS
+curl -fsSL https://raw.githubusercontent.com/gabrieldonadel/fullstop/main/install.sh | sh
+```
+
+```powershell
+# Windows
+irm https://raw.githubusercontent.com/gabrieldonadel/fullstop/main/install.ps1 | iex
+```
+
+Or build it from source: `cargo install --git https://github.com/gabrieldonadel/fullstop && fullstop install`.
+
+The installer downloads one binary to `~/.local/bin` (Windows: `%LOCALAPPDATA%\fullstop`) and runs `fullstop install`.
 
 `fullstop install` does the full setup. It is safe to run again.
 
@@ -62,7 +79,7 @@ The settings are in `~/.config/fullstop/config`. An environment variable such as
 
 ```sh
 fullstop uninstall
-cargo uninstall fullstop
+rm ~/.local/bin/fullstop
 ```
 
 `fullstop uninstall` stops the daemon, resumes frozen processes, and removes the hooks, the rules and the settings. It keeps your other agent settings.

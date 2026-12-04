@@ -7,9 +7,16 @@ use std::path::Path;
 use std::process::Command;
 use std::{env, fs};
 
-const RULE: &str = "\n## fullstop\n\n\
-If a command hangs, times out, or is blocked by fullstop, run `fullstop status`.\n\
-If it reports LOW DISK, delete the suggested paths, then try the command again.\n";
+const RULE_START: &str = "\n## fullstop\n";
+const RULE_END: &str = "delete the suggested paths, then try the command again.\n";
+
+/// The rule names the full path, because the binary is possibly not on the PATH of the agent.
+fn rule(exe: &str) -> String {
+    format!(
+        "{RULE_START}\nIf a command hangs, times out, or is blocked by fullstop, run `{exe} status`.\n\
+         If it reports LOW DISK, {RULE_END}"
+    )
+}
 const OPENCODE_PLUGIN: &str = include_str!("../contrib/opencode-fullstop.js");
 const OPENCODE_DIR: &str = ".config/opencode";
 const GROK_HOOK_FILE: &str = "hooks/fullstop.json"; // fullstop owns this file
@@ -66,7 +73,7 @@ pub fn install(with_service: bool) -> Result<(), String> {
         }
         let result = add_hook(&dir.join(h.hook_file), h.event, h.entry).and_then(|state| {
             if let Some(rules) = h.rules {
-                add_rule(&dir.join(rules))?;
+                add_rule(&dir.join(rules), &path)?;
             }
             Ok(state.to_string())
         });
@@ -76,7 +83,7 @@ pub fn install(with_service: bool) -> Result<(), String> {
     if opencode.is_dir() {
         let plugin = OPENCODE_PLUGIN.replace("spawnSync(\"fullstop\"", &format!("spawnSync({}", json!(path)));
         let result = write(&opencode.join("plugins/fullstop.js"), &plugin)
-            .and_then(|()| add_rule(&opencode.join("AGENTS.md")))
+            .and_then(|()| add_rule(&opencode.join("AGENTS.md"), &path))
             .map(|()| "plugin installed (not tested with a live OpenCode)".into());
         report("OpenCode", result);
     } else {
@@ -111,7 +118,9 @@ pub fn uninstall() {
     });
     report("OpenCode", result);
     let _ = fs::remove_file(crate::config_file());
-    println!("\nRemove the binary: `cargo uninstall fullstop`.");
+    if let Ok(exe) = env::current_exe() {
+        println!("\nThe binary stays. Delete it to finish: {}", exe.display());
+    }
 }
 
 fn report(name: &str, result: Result<String, String>) {
@@ -192,20 +201,19 @@ fn remove_hook(path: &Path, event: &str) -> Result<bool, String> {
     Ok(true)
 }
 
-fn add_rule(path: &Path) -> Result<(), String> {
+fn add_rule(path: &Path, exe: &str) -> Result<(), String> {
     let text = fs::read_to_string(path).unwrap_or_default();
-    if text.contains("fullstop status") {
+    if text.contains(RULE_START) {
         return Ok(());
     }
-    write(path, &(text + RULE))
+    write(path, &(text + &rule(exe)))
 }
 
 fn remove_rule(path: &Path) -> Result<bool, String> {
     let text = fs::read_to_string(path).unwrap_or_default();
-    if !text.contains(RULE) {
-        return Ok(false);
-    }
-    let rest = text.replace(RULE, "");
+    let Some(start) = text.find(RULE_START) else { return Ok(false) };
+    let Some(end) = text[start..].find(RULE_END) else { return Ok(false) };
+    let rest = format!("{}{}", &text[..start], &text[start + end + RULE_END.len()..]);
     if rest.trim().is_empty() {
         return remove_file(path); // install created this file
     }
@@ -324,8 +332,9 @@ mod tests {
 
         let rules = dir.join("AGENTS.md");
         write(&rules, "# Mine\n").unwrap();
-        add_rule(&rules).unwrap();
-        add_rule(&rules).unwrap();
+        add_rule(&rules, "/bin/fullstop").unwrap();
+        add_rule(&rules, "/bin/fullstop").unwrap();
+        assert_eq!(fs::read_to_string(&rules).unwrap().matches("/bin/fullstop status").count(), 1);
         assert_eq!(remove_rule(&rules), Ok(true));
         assert_eq!(fs::read_to_string(&rules).unwrap(), "# Mine\n");
         fs::remove_dir_all(dir).unwrap();
