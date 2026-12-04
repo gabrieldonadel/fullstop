@@ -50,6 +50,7 @@ The installer downloads one binary to `~/.local/bin` (Windows: `%LOCALAPPDATA%\f
 - It registers the hook in each agent harness that it finds: Claude Code, Codex CLI, Gemini CLI, Grok Build, Cursor, OpenCode.
 - It adds the fullstop rule to the instruction file of each harness.
 - It keeps your other settings and writes a `.fullstop-bak` copy of each settings file that it changes.
+- On a machine with Tuft, it also adds the hook to each Tuft session. Tuft sessions do not read `~/.claude/settings.json`. The daemon adds the hook to new sessions in some seconds, and a session that runs loads it with no restart.
 
 Use `fullstop install --no-service` on a machine with no service manager, then start `fullstop watch` yourself.
 

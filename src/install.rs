@@ -53,14 +53,55 @@ fn harnesses(hook: &str) -> [Harness; 5] {
     ]
 }
 
-pub fn install(with_service: bool) -> Result<(), String> {
+/// The binary path as agents get it, and the hook command.
+fn hook_command() -> Result<(String, String), String> {
     let exe = env::current_exe().map_err(|e| format!("cannot find the fullstop binary: {e}"))?;
-    let home = crate::home();
     // ponytail: forward slashes, because Claude Code on Windows runs hooks in Git Bash.
     // A path with spaces is quoted, which PowerShell hosts do not run. Add a
     // `commandWindows` variant if that occurs.
     let path = exe.to_string_lossy().replace('\\', "/");
     let hook = if path.contains(' ') { format!("\"{path}\" hook") } else { format!("{path} hook") };
+    Ok((path, hook))
+}
+
+/// Tuft starts each Claude Code session with its own configuration directory
+/// (`CLAUDE_CONFIG_DIR`), so the hook in `~/.claude/settings.json` does not load
+/// there. Each session reads `<session>/claude-config/settings.json`, and Tuft
+/// does not write that file. This adds the hook to each session that does not
+/// have it. The daemon calls it on each poll, so new sessions get the hook too.
+/// Returns the number of sessions that got the hook now.
+pub fn sync_tuft_sessions() -> usize {
+    let Ok(entries) = fs::read_dir(tuft_sessions()) else { return 0 };
+    let Ok((_, hook)) = hook_command() else { return 0 };
+    let entry = json!({"matcher": "*", "hooks": [{"type": "command", "command": hook}]});
+    let mut added = 0;
+    for session in entries.flatten() {
+        let config = session.path().join("claude-config");
+        let file = config.join("settings.json");
+        if !config.is_dir() || fs::read_to_string(&file).is_ok_and(|text| text.contains("fullstop")) {
+            continue;
+        }
+        if add_hook(&file, "PreToolUse", entry.clone()).is_ok() {
+            added += 1;
+            // The other files in that directory are private to the user.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&file, fs::Permissions::from_mode(0o600));
+            }
+        }
+    }
+    added
+}
+
+fn tuft_sessions() -> std::path::PathBuf {
+    crate::home().join(".config/tuft/sessions")
+}
+
+pub fn install(with_service: bool) -> Result<(), String> {
+    let exe = env::current_exe().map_err(|e| format!("cannot find the fullstop binary: {e}"))?;
+    let home = crate::home();
+    let (path, hook) = hook_command()?;
 
     if with_service {
         report("daemon", install_service(&exe, &home).map(|()| "started, and it starts again at login".into()));
@@ -90,6 +131,11 @@ pub fn install(with_service: bool) -> Result<(), String> {
         println!("  OpenCode: not found, skipped");
     }
 
+    if tuft_sessions().is_dir() {
+        let added = sync_tuft_sessions();
+        println!("  Tuft: hook registered in {added} more sessions. The daemon adds it to new sessions.");
+    }
+
     if home.join(".codex").is_dir() {
         println!("\nCodex CLI: run /hooks one time in Codex and approve the fullstop hook.");
     }
@@ -117,6 +163,13 @@ pub fn uninstall() {
         Ok(if removed || rule { "removed" } else { "nothing to remove" }.to_string())
     });
     report("OpenCode", result);
+    if let Ok(sessions) = fs::read_dir(tuft_sessions()) {
+        let removed = sessions
+            .flatten()
+            .filter(|s| remove_hook(&s.path().join("claude-config/settings.json"), "PreToolUse") == Ok(true))
+            .count();
+        println!("  Tuft: removed from {removed} sessions");
+    }
     let _ = fs::remove_file(crate::config_file());
     if let Ok(exe) = env::current_exe() {
         println!("\nThe binary stays. Delete it to finish: {}", exe.display());
@@ -196,8 +249,11 @@ fn remove_hook(path: &Path, event: &str) -> Result<bool, String> {
             root.as_object_mut().unwrap().shift_remove("hooks");
         }
     }
-    write(path, &(serde_json::to_string_pretty(&root).unwrap() + "\n"))?;
     let _ = fs::remove_file(backup(path));
+    if root.as_object().is_some_and(|object| object.is_empty()) {
+        return remove_file(path); // install created this file
+    }
+    write(path, &(serde_json::to_string_pretty(&root).unwrap() + "\n"))?;
     Ok(true)
 }
 
@@ -329,7 +385,7 @@ mod tests {
         let own = dir.join("hooks.json");
         add_hook(&own, "PreToolUse", entry).unwrap();
         remove_hook(&own, "PreToolUse").unwrap();
-        assert_eq!(fs::read_to_string(&own).unwrap().trim(), "{}");
+        assert!(!own.exists());
 
         write(&file, "{ not json").unwrap();
         assert!(add_hook(&file, "PreToolUse", json!({})).is_err());

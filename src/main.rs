@@ -238,6 +238,10 @@ fn watch(cfg: &Cfg) -> ! {
     let mut next_update_check = Instant::now();
     loop {
         let cfg = &crate::cfg(); // read again, so that `fullstop config` applies with no restart
+        let added = install::sync_tuft_sessions();
+        if added > 0 {
+            eprintln!("fullstop: registered the hook in {added} Tuft sessions");
+        }
         let free = free(cfg);
         match &frozen {
             None if free < cfg.min_free => {
