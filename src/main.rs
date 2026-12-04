@@ -29,6 +29,8 @@ settings (an environment variable such as FULLSTOP_MIN_FREE_GB has priority):
   interval-secs  poll interval of the daemon (default 5)
   path           a path on the disk to guard (default: home directory)
   agents         comma-separated agent process names
+  also-freeze    comma-separated texts. A process with an argument that ends with one
+                 of them is frozen too (default: GradleDaemon,KotlinCompileDaemon)
   auto-update    on or off (default on)";
 
 struct Cfg {
@@ -40,6 +42,8 @@ struct Cfg {
     interval: Duration,
     path: PathBuf,
     agents: Vec<String>,
+    /// Lowercase texts that mark build daemons, which run outside the process tree of the agent.
+    also_freeze: Vec<String>,
     auto_update: bool,
 }
 
@@ -47,7 +51,8 @@ fn home() -> PathBuf {
     env::var_os("HOME").or_else(|| env::var_os("USERPROFILE")).map(PathBuf::from).unwrap_or_else(|| ".".into())
 }
 
-const SETTINGS: [&str; 7] = ["block-gb", "min-free-gb", "resume-gb", "interval-secs", "path", "agents", "auto-update"];
+const SETTINGS: [&str; 8] =
+    ["block-gb", "min-free-gb", "resume-gb", "interval-secs", "path", "agents", "also-freeze", "auto-update"];
 
 fn config_file() -> PathBuf {
     home().join(".config/fullstop/config")
@@ -58,6 +63,11 @@ fn setting(file: &str, key: &str) -> Option<String> {
     let var = format!("FULLSTOP_{}", key.replace('-', "_").to_uppercase());
     let from_file = || file.lines().find_map(|l| l.strip_prefix(key)?.strip_prefix('=').map(|v| v.trim().to_string()));
     env::var(var).ok().or_else(from_file)
+}
+
+/// A comma-separated setting as lowercase items.
+fn list(value: &str) -> Vec<String> {
+    value.split(',').map(|item| item.trim().to_lowercase()).filter(|item| !item.is_empty()).collect()
 }
 
 fn cfg() -> Cfg {
@@ -71,7 +81,8 @@ fn cfg() -> Cfg {
         resume: (num("resume-gb", min + 2.0) * GB as f64) as u64,
         interval: Duration::from_secs_f64(num("interval-secs", 5.0).max(0.1)),
         path: setting(&file, "path").map(PathBuf::from).unwrap_or_else(home),
-        agents: agents.split(',').map(|a| a.trim().to_lowercase()).filter(|a| !a.is_empty()).collect(),
+        agents: list(&agents),
+        also_freeze: list(&setting(&file, "also-freeze").unwrap_or_else(|| DEFAULT_ALSO_FREEZE.into())),
         auto_update: setting(&file, "auto-update").as_deref() != Some("off"),
     }
 }
@@ -89,6 +100,7 @@ fn config(args: &[String]) -> Result<(), String> {
             println!("interval-secs  {}", c.interval.as_secs_f64());
             println!("path           {}", c.path.display());
             println!("agents         {}", c.agents.join(","));
+            println!("also-freeze    {}", c.also_freeze.join(","));
             println!("auto-update    {}", if c.auto_update { "on" } else { "off" });
             Ok(())
         }
@@ -130,6 +142,11 @@ fn gb(bytes: u64) -> String {
 
 // ---------- process selection ----------
 
+/// Build daemons detach from the command that starts them, so they are not
+/// descendants of the agent. They do the disk writes of a build.
+// ponytail: a fixed text match. Add texts with `fullstop config also-freeze`; a job
+// that launchd starts for an agent has no common name, so it needs its own text.
+const DEFAULT_ALSO_FREEZE: &str = "GradleDaemon,KotlinCompileDaemon";
 const DEFAULT_AGENTS: &str = "claude,codex,gemini,cursor-agent,grok,opencode";
 /// Runtimes that start an agent as a script: `node /usr/local/bin/gemini`.
 const RUNTIMES: [&str; 3] = ["node", "bun", "deno"];
@@ -157,18 +174,24 @@ fn is_agent(p: &Proc, agents: &[String]) -> bool {
         || (RUNTIMES.contains(&name.as_str()) && p.cmd.get(1).is_some_and(|script| agents.contains(&stem(script))))
 }
 
-/// All descendants of agent processes. Agents and fullstop are not included,
-/// because the agent must stay alive to do the cleanup.
-fn targets(procs: &[Proc], agents: &[String]) -> Vec<u32> {
+/// The processes to freeze: all descendants of agent processes, plus build
+/// daemons and their descendants. Agents and fullstop are not included, because
+/// the agent must stay alive to do the cleanup.
+fn targets(procs: &[Proc], agents: &[String], also_freeze: &[String]) -> Vec<u32> {
     let mut children: HashMap<u32, Vec<&Proc>> = HashMap::new();
     for p in procs {
         if let Some(parent) = p.parent {
             children.entry(parent).or_default().push(p);
         }
     }
+    // An argument must end with the text. A match anywhere in the command line
+    // also selects each shell that has the text in its script.
+    let is_daemon = |p: &Proc| {
+        p.cmd.iter().any(|arg| also_freeze.iter().any(|text| arg.to_lowercase().ends_with(text.as_str())))
+    };
     let mut seen = HashSet::new();
     let mut out = Vec::new();
-    let mut stack: Vec<&Proc> = procs.iter().filter(|p| is_agent(p, agents)).collect();
+    let mut stack: Vec<&Proc> = procs.iter().filter(|p| is_agent(p, agents) || is_daemon(p)).collect();
     while let Some(p) = stack.pop() {
         if !seen.insert(p.pid) {
             continue;
@@ -218,7 +241,7 @@ fn watch(cfg: &Cfg) -> ! {
         let free = free(cfg);
         match &frozen {
             None if free < cfg.min_free => {
-                let pids = targets(&snapshot(), &cfg.agents);
+                let pids = targets(&snapshot(), &cfg.agents, &cfg.also_freeze);
                 let ok = pids.iter().filter(|&&pid| freeze::set_frozen(pid, true)).count();
                 eprintln!("fullstop: {} free, froze {ok} of {} processes", gb(free), pids.len());
                 frozen = Some(pids);
@@ -257,7 +280,7 @@ fn watch(cfg: &Cfg) -> ! {
 }
 
 fn resume(cfg: &Cfg) {
-    let pids = targets(&snapshot(), &cfg.agents);
+    let pids = targets(&snapshot(), &cfg.agents, &cfg.also_freeze);
     for &pid in &pids {
         freeze::set_frozen(pid, false);
     }
@@ -598,10 +621,16 @@ mod tests {
             proc(21, 20, "tsc", &[]),
             proc(30, 1, "node", &["node", "server.js"]), // not an agent
             proc(31, 30, "esbuild", &[]),
+            // A Gradle daemon is a child of launchd, not of the agent.
+            proc(40, 1, "java", &["java", "-cp", "x.jar", "org.gradle.launcher.daemon.bootstrap.GradleDaemon", "8.5"]),
+            proc(41, 40, "java", &["java", "worker"]),
+            proc(42, 1, "fullstop", &["fullstop", "config", "also-freeze", "GradleDaemon"]),
+            proc(43, 1, "zsh", &["zsh", "-c", "pkill -f GradleDaemon; sleep 1"]), // text inside a script: no match
         ];
-        let mut pids = targets(&procs, &agents);
+        let mut pids = targets(&procs, &agents, &["gradledaemon".to_string()]);
         pids.sort();
-        assert_eq!(pids, [11, 12, 15, 21]);
+        assert_eq!(pids, [11, 12, 15, 21, 40, 41]);
+        assert_eq!(targets(&procs, &agents, &[]).len(), 4);
     }
 
     #[test]

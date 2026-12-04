@@ -84,6 +84,7 @@ A change applies immediately. No restart is necessary.
 | `interval-secs` | `5` | Poll interval of the daemon. |
 | `path` | home directory | A path on the disk to guard. |
 | `agents` | `claude,codex,gemini,cursor-agent,grok,opencode` | Agent process names. |
+| `also-freeze` | `GradleDaemon,KotlinCompileDaemon` | Texts that mark build daemons. A process with an argument that ends with one of them is frozen too. |
 | `auto-update` | `on` | The daemon installs new releases. |
 
 The settings are in `~/.config/fullstop/config`. An environment variable such as `FULLSTOP_MIN_FREE_GB` has priority over the file.
@@ -200,7 +201,7 @@ If it reports LOW DISK, delete the suggested paths, then try the command again.
 
 - An agent that waits for a frozen command sees the message only after that command times out.
 - Processes that start after the freeze are not frozen. The hook blocks them.
-- Writers outside the agent process tree (for example the Docker daemon) are not frozen.
+- Gradle and Kotlin daemons are frozen, although they run outside the agent process tree. Other writers outside that tree (for example the Docker daemon, or a launchd job) are not frozen. Add them with `fullstop config also-freeze`.
 - MCP servers are children of the agent, so they are frozen too.
 - If the hook fails or times out, each harness permits the command.
 - Windows Task Scheduler stops a task after 72 hours by default.
