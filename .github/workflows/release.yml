@@ -66,3 +66,11 @@ jobs:
           Get-Process fullstop
           Get-Content "$HOME\.claude\settings.json"
           & $exe uninstall
+      # Builds a binary with an old version, then lets it update itself to this release.
+      - shell: bash
+        run: |
+          sed -i.bak '3s/.*/version = "0.0.1"/' Cargo.toml
+          cargo build
+          ./target/debug/fullstop --version
+          ./target/debug/fullstop update
+          test "$(./target/debug/fullstop --version)" = "fullstop ${GITHUB_REF_NAME#v}"

@@ -1,20 +1,22 @@
 mod freeze;
 mod install;
+mod update;
 
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use std::{env, fs};
 use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
 const GB: u64 = 1 << 30;
-const USAGE: &str = "usage: fullstop <install [--no-service] | uninstall | config | watch | status | resume | hook>
+const USAGE: &str = "usage: fullstop <install [--no-service] | uninstall | config | update | watch | status | resume | hook>
 
   install    Sets up everything: starts the daemon and registers the hook in each agent.
   uninstall  Removes the daemon, the hooks, the rules and the settings.
   config     Shows the settings. `fullstop config min-free-gb 20` changes one setting.
+  update     Installs the latest release now. The daemon also does this one time each day.
   watch    Daemon. Freezes the child processes of agents when free space is low.
   status   Prints the free space and the suggested deletions.
   resume   Resumes all child processes of agents (use after a daemon crash).
@@ -25,7 +27,8 @@ settings (an environment variable such as FULLSTOP_MIN_FREE_GB has priority):
   resume-gb      resume at this free space (default: min-free-gb + 2)
   interval-secs  poll interval of the daemon (default 5)
   path           a path on the disk to guard (default: home directory)
-  agents         comma-separated agent process names";
+  agents         comma-separated agent process names
+  auto-update    on or off (default on)";
 
 struct Cfg {
     min_free: u64,
@@ -33,13 +36,14 @@ struct Cfg {
     interval: Duration,
     path: PathBuf,
     agents: Vec<String>,
+    auto_update: bool,
 }
 
 fn home() -> PathBuf {
     env::var_os("HOME").or_else(|| env::var_os("USERPROFILE")).map(PathBuf::from).unwrap_or_else(|| ".".into())
 }
 
-const SETTINGS: [&str; 5] = ["min-free-gb", "resume-gb", "interval-secs", "path", "agents"];
+const SETTINGS: [&str; 6] = ["min-free-gb", "resume-gb", "interval-secs", "path", "agents", "auto-update"];
 
 fn config_file() -> PathBuf {
     home().join(".config/fullstop/config")
@@ -63,6 +67,7 @@ fn cfg() -> Cfg {
         interval: Duration::from_secs_f64(num("interval-secs", 5.0).max(0.1)),
         path: setting(&file, "path").map(PathBuf::from).unwrap_or_else(home),
         agents: agents.split(',').map(|a| a.trim().to_lowercase()).filter(|a| !a.is_empty()).collect(),
+        auto_update: setting(&file, "auto-update").as_deref() != Some("off"),
     }
 }
 
@@ -78,12 +83,16 @@ fn config(args: &[String]) -> Result<(), String> {
             println!("interval-secs  {}", c.interval.as_secs_f64());
             println!("path           {}", c.path.display());
             println!("agents         {}", c.agents.join(","));
+            println!("auto-update    {}", if c.auto_update { "on" } else { "off" });
             Ok(())
         }
         [key, value] if SETTINGS.contains(&key.as_str()) => {
             let is_number = key.ends_with("-gb") || key.ends_with("-secs");
             if is_number && !value.parse::<f64>().is_ok_and(|n| n > 0.0 && n.is_finite()) {
                 return Err(format!("{key} must be a number larger than 0"));
+            }
+            if key == "auto-update" && value != "on" && value != "off" {
+                return Err("auto-update must be on or off".into());
             }
             let file = config_file();
             let old = fs::read_to_string(&file).unwrap_or_default();
@@ -194,6 +203,10 @@ fn watch(cfg: &Cfg) -> ! {
     // Processes that start later are not frozen: the hook gates those, and the
     // cleanup commands of the agent must run. Re-scan on each poll if writers escape.
     let mut frozen: Option<Vec<u32>> = None;
+    let exe = env::current_exe().ok();
+    let modified = |exe: &Path| fs::metadata(exe).and_then(|m| m.modified()).ok();
+    let mut started = exe.as_deref().and_then(modified);
+    let mut next_update_check = Instant::now();
     loop {
         let cfg = &crate::cfg(); // read again, so that `fullstop config` applies with no restart
         let free = free(cfg);
@@ -212,6 +225,26 @@ fn watch(cfg: &Cfg) -> ! {
                 frozen = None;
             }
             _ => {}
+        }
+        // Never update or restart while processes are frozen or the disk is low:
+        // the frozen PIDs are only in this process, and a download uses disk space.
+        if let (None, true, Some(exe)) = (&frozen, free >= cfg.min_free, &exe) {
+            if cfg.auto_update && Instant::now() >= next_update_check {
+                next_update_check = Instant::now() + Duration::from_secs(24 * 60 * 60);
+                match update::update(exe) {
+                    Ok(Some(tag)) => eprintln!("fullstop: updated to {tag}"),
+                    Ok(None) => {}
+                    Err(error) => eprintln!("fullstop: update failed: {error}"),
+                }
+            }
+            // The binary changed (auto-update, `fullstop update`, or the installer).
+            let now = modified(exe);
+            if now.is_some() && now != started {
+                eprintln!("fullstop: the binary changed, restarting");
+                let error = update::restart(exe);
+                eprintln!("fullstop: restart failed: {error}");
+                started = now;
+            }
         }
         std::thread::sleep(cfg.interval);
     }
@@ -380,6 +413,14 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         }
+        Some("update") => match env::current_exe().map_err(|e| e.to_string()).and_then(|exe| update::update(&exe)) {
+            Ok(Some(tag)) => println!("fullstop: updated to {tag}. The daemon restarts in some seconds."),
+            Ok(None) => println!("fullstop: {} is the latest release.", env!("CARGO_PKG_VERSION")),
+            Err(error) => {
+                eprintln!("fullstop: update failed: {error}");
+                return ExitCode::FAILURE;
+            }
+        },
         Some("--version") => println!("fullstop {}", env!("CARGO_PKG_VERSION")),
         Some("uninstall") => {
             install::uninstall();

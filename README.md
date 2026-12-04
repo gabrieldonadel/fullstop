@@ -51,6 +51,7 @@ Use `fullstop install --no-service` on a machine with no service manager, then s
 | `fullstop install` | Starts the daemon and registers the hook in each agent harness. |
 | `fullstop uninstall` | Removes the daemon, the hooks, the rules and the settings. |
 | `fullstop config` | Shows the settings, or changes one setting. |
+| `fullstop update` | Installs the latest release now. |
 | `fullstop watch` | Daemon. Polls the free space and freezes or resumes processes. |
 | `fullstop status` | Prints the free space and the suggested deletions. |
 | `fullstop hook` | Pre-tool hook. Exit code 2 and a reason on stderr while the disk is low. |
@@ -72,8 +73,18 @@ A change applies immediately. No restart is necessary.
 | `interval-secs` | `5` | Poll interval of the daemon. |
 | `path` | home directory | A path on the disk to guard. |
 | `agents` | `claude,codex,gemini,cursor-agent,grok,opencode` | Agent process names. |
+| `auto-update` | `on` | The daemon installs new releases. |
 
 The settings are in `~/.config/fullstop/config`. An environment variable such as `FULLSTOP_MIN_FREE_GB` has priority over the file.
+
+## Updates
+
+The daemon looks for a new release when it starts, and then one time each day. It downloads the new binary, runs it to check it, replaces the old binary, and restarts itself.
+
+- It does not update while processes are frozen or while the disk is low.
+- `fullstop update` does the update immediately.
+- `fullstop config auto-update off` stops the automatic updates.
+- The download uses `curl` and HTTPS to github.com. There is no signature check.
 
 ## Uninstall
 
