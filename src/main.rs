@@ -10,20 +10,22 @@ use std::{env, fs};
 use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
 const GB: u64 = 1 << 30;
-const USAGE: &str = "usage: fullstop <install [--no-service] | watch | status | resume | hook>
+const USAGE: &str = "usage: fullstop <install [--no-service] | uninstall | config | watch | status | resume | hook>
 
-  install  Sets up everything: starts the daemon and registers the hook in each agent.
+  install    Sets up everything: starts the daemon and registers the hook in each agent.
+  uninstall  Removes the daemon, the hooks, the rules and the settings.
+  config     Shows the settings. `fullstop config min-free-gb 20` changes one setting.
   watch    Daemon. Freezes the child processes of agents when free space is low.
   status   Prints the free space and the suggested deletions.
   resume   Resumes all child processes of agents (use after a daemon crash).
   hook     Pre-tool hook for agent harnesses. Blocks commands while space is low.
 
-environment:
-  FULLSTOP_MIN_FREE_GB    freeze below this free space (default 10)
-  FULLSTOP_RESUME_GB      resume at this free space (default: minimum + 2)
-  FULLSTOP_INTERVAL_SECS  poll interval of the daemon (default 5)
-  FULLSTOP_PATH           a path on the disk to guard (default: home directory)
-  FULLSTOP_AGENTS         comma-separated agent process names";
+settings (an environment variable such as FULLSTOP_MIN_FREE_GB has priority):
+  min-free-gb    freeze below this free space (default 10)
+  resume-gb      resume at this free space (default: min-free-gb + 2)
+  interval-secs  poll interval of the daemon (default 5)
+  path           a path on the disk to guard (default: home directory)
+  agents         comma-separated agent process names";
 
 struct Cfg {
     min_free: u64,
@@ -33,23 +35,69 @@ struct Cfg {
     agents: Vec<String>,
 }
 
-fn env_num(key: &str, default: f64) -> f64 {
-    env::var(key).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
-}
-
 fn home() -> PathBuf {
     env::var_os("HOME").or_else(|| env::var_os("USERPROFILE")).map(PathBuf::from).unwrap_or_else(|| ".".into())
 }
 
+const SETTINGS: [&str; 5] = ["min-free-gb", "resume-gb", "interval-secs", "path", "agents"];
+
+fn config_file() -> PathBuf {
+    home().join(".config/fullstop/config")
+}
+
+/// One setting. The environment variable has priority, then the config file.
+fn setting(file: &str, key: &str) -> Option<String> {
+    let var = format!("FULLSTOP_{}", key.replace('-', "_").to_uppercase());
+    let from_file = || file.lines().find_map(|l| l.strip_prefix(key)?.strip_prefix('=').map(|v| v.trim().to_string()));
+    env::var(var).ok().or_else(from_file)
+}
+
 fn cfg() -> Cfg {
-    let min = env_num("FULLSTOP_MIN_FREE_GB", 10.0);
-    let agents = env::var("FULLSTOP_AGENTS").unwrap_or_else(|_| DEFAULT_AGENTS.into());
+    let file = fs::read_to_string(config_file()).unwrap_or_default();
+    let num = |key, default| setting(&file, key).and_then(|v| v.parse().ok()).unwrap_or(default);
+    let min = num("min-free-gb", 10.0);
+    let agents = setting(&file, "agents").unwrap_or_else(|| DEFAULT_AGENTS.into());
     Cfg {
         min_free: (min * GB as f64) as u64,
-        resume: (env_num("FULLSTOP_RESUME_GB", min + 2.0) * GB as f64) as u64,
-        interval: Duration::from_secs_f64(env_num("FULLSTOP_INTERVAL_SECS", 5.0).max(0.1)),
-        path: env::var_os("FULLSTOP_PATH").map(PathBuf::from).unwrap_or_else(home),
+        resume: (num("resume-gb", min + 2.0) * GB as f64) as u64,
+        interval: Duration::from_secs_f64(num("interval-secs", 5.0).max(0.1)),
+        path: setting(&file, "path").map(PathBuf::from).unwrap_or_else(home),
         agents: agents.split(',').map(|a| a.trim().to_lowercase()).filter(|a| !a.is_empty()).collect(),
+    }
+}
+
+/// `fullstop config` shows the settings. `fullstop config <setting> <value>` saves one.
+/// The daemon and the hook read the file again each time, so no restart is necessary.
+fn config(args: &[String]) -> Result<(), String> {
+    match args {
+        [] => {
+            let c = cfg();
+            let gib = |bytes: u64| bytes as f64 / GB as f64;
+            println!("min-free-gb    {}", gib(c.min_free));
+            println!("resume-gb      {}", gib(c.resume));
+            println!("interval-secs  {}", c.interval.as_secs_f64());
+            println!("path           {}", c.path.display());
+            println!("agents         {}", c.agents.join(","));
+            Ok(())
+        }
+        [key, value] if SETTINGS.contains(&key.as_str()) => {
+            let is_number = key.ends_with("-gb") || key.ends_with("-secs");
+            if is_number && !value.parse::<f64>().is_ok_and(|n| n > 0.0 && n.is_finite()) {
+                return Err(format!("{key} must be a number larger than 0"));
+            }
+            let file = config_file();
+            let old = fs::read_to_string(&file).unwrap_or_default();
+            let prefix = format!("{key}=");
+            let mut lines: Vec<&str> = old.lines().filter(|l| !l.starts_with(&prefix)).collect();
+            let new = format!("{key}={value}");
+            lines.push(&new);
+            fs::create_dir_all(file.parent().unwrap())
+                .and_then(|()| fs::write(&file, lines.join("\n") + "\n"))
+                .map_err(|e| format!("cannot write {}: {e}", file.display()))?;
+            println!("{key} = {value}");
+            Ok(())
+        }
+        _ => Err(format!("usage: fullstop config [<setting> <value>]\nsettings: {}", SETTINGS.join(", "))),
     }
 }
 
@@ -147,6 +195,7 @@ fn watch(cfg: &Cfg) -> ! {
     // cleanup commands of the agent must run. Re-scan on each poll if writers escape.
     let mut frozen: Option<Vec<u32>> = None;
     loop {
+        let cfg = &crate::cfg(); // read again, so that `fullstop config` applies with no restart
         let free = free(cfg);
         match &frozen {
             None if free < cfg.min_free => {
@@ -321,11 +370,19 @@ fn main() -> ExitCode {
         Some("status") => println!("{}", status_text(&cfg, free(&cfg))),
         Some("resume") => resume(&cfg),
         Some("hook") => return hook(&cfg),
-        Some("install") => {
-            if let Err(error) = install::install(!args.contains(&"--no-service".to_string())) {
+        Some("install") | Some("config") => {
+            let result = match args[0].as_str() {
+                "install" => install::install(!args.contains(&"--no-service".to_string())),
+                _ => config(&args[1..]),
+            };
+            if let Err(error) = result {
                 eprintln!("fullstop: {error}");
                 return ExitCode::FAILURE;
             }
+        }
+        Some("uninstall") => {
+            install::uninstall();
+            resume(&cfg);
         }
         _ => {
             eprintln!("{USAGE}");

@@ -1,5 +1,6 @@
-//! `fullstop install`: starts the daemon as a service and registers the hook
-//! in each agent harness that is present on this machine. Safe to run again.
+//! `fullstop install` starts the daemon as a service and registers the hook in
+//! each agent harness that is present on this machine. Safe to run again.
+//! `fullstop uninstall` removes all of that.
 
 use serde_json::{Value, json};
 use std::path::Path;
@@ -10,6 +11,40 @@ const RULE: &str = "\n## fullstop\n\n\
 If a command hangs, times out, or is blocked by fullstop, run `fullstop status`.\n\
 If it reports LOW DISK, delete the suggested paths, then try the command again.\n";
 const OPENCODE_PLUGIN: &str = include_str!("../contrib/opencode-fullstop.js");
+const OPENCODE_DIR: &str = ".config/opencode";
+const GROK_HOOK_FILE: &str = "hooks/fullstop.json"; // fullstop owns this file
+
+struct Harness {
+    name: &'static str,
+    dir: &'static str,
+    hook_file: &'static str,
+    event: &'static str,
+    entry: Value,
+    rules: Option<&'static str>,
+}
+
+fn harnesses(hook: &str) -> [Harness; 5] {
+    let nested = |matcher: &str, extra: Value| {
+        let mut command = json!({"type": "command", "command": hook});
+        command.as_object_mut().unwrap().extend(extra.as_object().cloned().unwrap_or_default());
+        json!({"matcher": matcher, "hooks": [command]})
+    };
+    let harness = |name, dir, hook_file, event, entry, rules| Harness { name, dir, hook_file, event, entry, rules };
+    [
+        harness("Claude Code", ".claude", "settings.json", "PreToolUse", nested("*", json!({})), Some("CLAUDE.md")),
+        harness("Codex CLI", ".codex", "hooks.json", "PreToolUse", nested("*", json!({})), Some("AGENTS.md")),
+        harness(
+            "Gemini CLI",
+            ".gemini",
+            "settings.json",
+            "BeforeTool",
+            nested("run_shell_command", json!({"name": "fullstop", "timeout": 5000})),
+            Some("GEMINI.md"),
+        ),
+        harness("Grok Build", ".grok", GROK_HOOK_FILE, "PreToolUse", nested("Bash", json!({"timeout": 15})), None),
+        harness("Cursor", ".cursor", "hooks.json", "preToolUse", json!({"command": hook, "matcher": "Shell"}), None),
+    ]
+}
 
 pub fn install(with_service: bool) -> Result<(), String> {
     let exe = env::current_exe().map_err(|e| format!("cannot find the fullstop binary: {e}"))?;
@@ -23,47 +58,21 @@ pub fn install(with_service: bool) -> Result<(), String> {
     if with_service {
         report("daemon", install_service(&exe, &home).map(|()| "started, and it starts again at login".into()));
     }
-
-    let nested = |matcher: Option<&str>, extra: Value| {
-        let mut command = json!({"type": "command", "command": hook});
-        command.as_object_mut().unwrap().extend(extra.as_object().cloned().unwrap_or_default());
-        let mut entry = json!({"hooks": [command]});
-        if let Some(matcher) = matcher {
-            entry["matcher"] = json!(matcher);
-        }
-        entry
-    };
-    // (name, harness directory, hook file, event, hook entry, instruction file)
-    let harnesses = [
-        ("Claude Code", ".claude", "settings.json", "PreToolUse", nested(Some("*"), json!({})), Some("CLAUDE.md")),
-        ("Codex CLI", ".codex", "hooks.json", "PreToolUse", nested(Some("*"), json!({})), Some("AGENTS.md")),
-        (
-            "Gemini CLI",
-            ".gemini",
-            "settings.json",
-            "BeforeTool",
-            nested(Some("run_shell_command"), json!({"name": "fullstop", "timeout": 5000})),
-            Some("GEMINI.md"),
-        ),
-        ("Grok Build", ".grok", "hooks/fullstop.json", "PreToolUse", nested(Some("Bash"), json!({"timeout": 15})), None),
-        ("Cursor", ".cursor", "hooks.json", "preToolUse", json!({"command": hook, "matcher": "Shell"}), None),
-    ];
-    for (name, dir, file, event, entry, rules) in harnesses {
-        let dir = home.join(dir);
+    for h in harnesses(&hook) {
+        let dir = home.join(h.dir);
         if !dir.is_dir() {
-            println!("  {name}: not found, skipped");
+            println!("  {}: not found, skipped", h.name);
             continue;
         }
-        let result = add_hook(&dir.join(file), event, entry).and_then(|state| {
-            if let Some(rules) = rules {
+        let result = add_hook(&dir.join(h.hook_file), h.event, h.entry).and_then(|state| {
+            if let Some(rules) = h.rules {
                 add_rule(&dir.join(rules))?;
             }
             Ok(state.to_string())
         });
-        report(name, result);
+        report(h.name, result);
     }
-
-    let opencode = home.join(".config/opencode");
+    let opencode = home.join(OPENCODE_DIR);
     if opencode.is_dir() {
         let plugin = OPENCODE_PLUGIN.replace("spawnSync(\"fullstop\"", &format!("spawnSync({}", json!(path)));
         let result = write(&opencode.join("plugins/fullstop.js"), &plugin)
@@ -78,7 +87,31 @@ pub fn install(with_service: bool) -> Result<(), String> {
         println!("\nCodex CLI: run /hooks one time in Codex and approve the fullstop hook.");
     }
     println!("Restart agents that are running, so that they load the hook.");
+    println!("Change the limit: `fullstop config min-free-gb 20`.");
     Ok(())
+}
+
+pub fn uninstall() {
+    let home = crate::home();
+    report("daemon", uninstall_service(&home).map(|()| "stopped and removed".into()));
+    for h in harnesses("") {
+        let dir = home.join(h.dir);
+        let file = dir.join(h.hook_file);
+        let hook = if h.hook_file == GROK_HOOK_FILE { remove_file(&file) } else { remove_hook(&file, h.event) };
+        let result = hook.and_then(|removed| {
+            let rule = h.rules.map_or(Ok(false), |rules| remove_rule(&dir.join(rules)))?;
+            Ok(if removed || rule { "removed" } else { "nothing to remove" }.to_string())
+        });
+        report(h.name, result);
+    }
+    let opencode = home.join(OPENCODE_DIR);
+    let result = remove_file(&opencode.join("plugins/fullstop.js")).and_then(|removed| {
+        let rule = remove_rule(&opencode.join("AGENTS.md"))?;
+        Ok(if removed || rule { "removed" } else { "nothing to remove" }.to_string())
+    });
+    report("OpenCode", result);
+    let _ = fs::remove_file(crate::config_file());
+    println!("\nRemove the binary: `cargo uninstall fullstop`.");
 }
 
 fn report(name: &str, result: Result<String, String>) {
@@ -95,12 +128,28 @@ fn write(path: &Path, content: &str) -> Result<(), String> {
     fs::write(path, content).map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
 
+/// Returns true when the file was there.
+fn remove_file(path: &Path) -> Result<bool, String> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("cannot remove {}: {e}", path.display())),
+    }
+}
+
+fn backup(path: &Path) -> String {
+    format!("{}.fullstop-bak", path.display())
+}
+
+fn parse(path: &Path, text: &str) -> Result<Value, String> {
+    serde_json::from_str(text).map_err(|e| format!("cannot parse {}: {e}. File not changed", path.display()))
+}
+
 /// Adds the hook entry to a JSON settings file and keeps all other settings.
 fn add_hook(path: &Path, event: &str, entry: Value) -> Result<&'static str, String> {
     let bad = || format!("{} has a structure that fullstop does not know. File not changed", path.display());
     let mut root: Value = match fs::read_to_string(path) {
-        Ok(text) if !text.trim().is_empty() => serde_json::from_str(&text)
-            .map_err(|e| format!("cannot parse {}: {e}. File not changed", path.display()))?,
+        Ok(text) if !text.trim().is_empty() => parse(path, &text)?,
         _ => json!({}),
     };
     let object = root.as_object_mut().ok_or_else(bad)?;
@@ -114,11 +163,33 @@ fn add_hook(path: &Path, event: &str, entry: Value) -> Result<&'static str, Stri
     }
     list.push(entry);
     if path.exists() {
-        let backup = format!("{}.fullstop-bak", path.display());
+        let backup = backup(path);
         fs::copy(path, &backup).map_err(|e| format!("cannot write the backup {backup}: {e}. File not changed"))?;
     }
     write(path, &(serde_json::to_string_pretty(&root).unwrap() + "\n"))?;
     Ok("hook registered")
+}
+
+/// Removes the fullstop entries from a JSON settings file. Returns true when it changed the file.
+fn remove_hook(path: &Path, event: &str) -> Result<bool, String> {
+    let Ok(text) = fs::read_to_string(path) else { return Ok(false) };
+    let mut root = parse(path, &text)?;
+    let Some(hooks) = root.get_mut("hooks").and_then(Value::as_object_mut) else { return Ok(false) };
+    let Some(list) = hooks.get_mut(event).and_then(Value::as_array_mut) else { return Ok(false) };
+    let before = list.len();
+    list.retain(|e| !e.to_string().contains("fullstop"));
+    if list.len() == before {
+        return Ok(false);
+    }
+    if list.is_empty() {
+        hooks.shift_remove(event);
+        if hooks.is_empty() {
+            root.as_object_mut().unwrap().shift_remove("hooks");
+        }
+    }
+    write(path, &(serde_json::to_string_pretty(&root).unwrap() + "\n"))?;
+    let _ = fs::remove_file(backup(path));
+    Ok(true)
 }
 
 fn add_rule(path: &Path) -> Result<(), String> {
@@ -129,6 +200,18 @@ fn add_rule(path: &Path) -> Result<(), String> {
     write(path, &(text + RULE))
 }
 
+fn remove_rule(path: &Path) -> Result<bool, String> {
+    let text = fs::read_to_string(path).unwrap_or_default();
+    if !text.contains(RULE) {
+        return Ok(false);
+    }
+    let rest = text.replace(RULE, "");
+    if rest.trim().is_empty() {
+        return remove_file(path); // install created this file
+    }
+    write(path, &rest).map(|()| true)
+}
+
 fn run(program: &str, args: &[&str]) -> Result<(), String> {
     let out = Command::new(program).args(args).output().map_err(|e| format!("cannot run {program}: {e}"))?;
     if out.status.success() {
@@ -137,11 +220,14 @@ fn run(program: &str, args: &[&str]) -> Result<(), String> {
     Err(format!("`{program} {}` failed: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim()))
 }
 
+const PLIST: &str = "Library/LaunchAgents/dev.fullstop.plist";
+const UNIT: &str = ".config/systemd/user/fullstop.service";
+
 fn install_service(exe: &Path, home: &Path) -> Result<(), String> {
     let exe = exe.display().to_string();
     let manual = |e: String| format!("{e}. Start it by hand: `{exe} watch`");
     if cfg!(target_os = "macos") {
-        let plist = home.join("Library/LaunchAgents/dev.fullstop.plist");
+        let plist = home.join(PLIST);
         let xml_exe = exe.replace('&', "&amp;").replace('<', "&lt;");
         write(
             &plist,
@@ -172,7 +258,7 @@ fn install_service(exe: &Path, home: &Path) -> Result<(), String> {
             "[Unit]\nDescription=fullstop\n\n[Service]\nExecStart=\"{exe}\" watch\nExecStopPost=\"{exe}\" resume\n\
              Restart=always\n\n[Install]\nWantedBy=default.target\n"
         );
-        write(&home.join(".config/systemd/user/fullstop.service"), &unit)?;
+        write(&home.join(UNIT), &unit)?;
         run("systemctl", &["--user", "daemon-reload"])
             .and_then(|()| run("systemctl", &["--user", "enable", "fullstop"]))
             .and_then(|()| run("systemctl", &["--user", "restart", "fullstop"]))
@@ -183,26 +269,65 @@ fn install_service(exe: &Path, home: &Path) -> Result<(), String> {
     }
 }
 
+/// Stop errors are ignored: the service is possibly not installed.
+fn uninstall_service(home: &Path) -> Result<(), String> {
+    if cfg!(target_os = "macos") {
+        let plist = home.join(PLIST);
+        let _ = run("launchctl", &["unload", &plist.display().to_string()]);
+        remove_file(&plist).map(|_| ())
+    } else if cfg!(windows) {
+        let _ = run("schtasks", &["/End", "/TN", "fullstop"]);
+        let _ = run("schtasks", &["/Delete", "/F", "/TN", "fullstop"]);
+        Ok(())
+    } else {
+        let _ = run("systemctl", &["--user", "disable", "--now", "fullstop"]);
+        let removed = remove_file(&home.join(UNIT));
+        let _ = run("systemctl", &["--user", "daemon-reload"]);
+        removed.map(|_| ())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn add_hook_keeps_settings_and_runs_one_time() {
+    fn hook_and_rule_round_trip() {
         let dir = env::temp_dir().join(format!("fullstop-test-{}", std::process::id()));
         let file = dir.join("settings.json");
-        write(&file, r#"{"model": "x", "hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": []}]}}"#).unwrap();
+        let original = r#"{"model": "x", "hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": []}]}}"#;
+        write(&file, original).unwrap();
         let entry = json!({"matcher": "*", "hooks": [{"type": "command", "command": "/bin/fullstop hook"}]});
 
         assert_eq!(add_hook(&file, "PreToolUse", entry.clone()), Ok("hook registered"));
-        assert_eq!(add_hook(&file, "PreToolUse", entry), Ok("hook already registered"));
-        let root: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(add_hook(&file, "PreToolUse", entry.clone()), Ok("hook already registered"));
+        let root = parse(&file, &fs::read_to_string(&file).unwrap()).unwrap();
         assert_eq!(root["model"], "x");
         assert_eq!(root["hooks"]["PreToolUse"].as_array().unwrap().len(), 2);
 
+        // Uninstall gives back the settings of the user.
+        assert_eq!(remove_hook(&file, "PreToolUse"), Ok(true));
+        assert_eq!(remove_hook(&file, "PreToolUse"), Ok(false));
+        let restored = parse(&file, &fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(restored, parse(&file, original).unwrap());
+
+        // A file that install created has no content left after uninstall.
+        let own = dir.join("hooks.json");
+        add_hook(&own, "PreToolUse", entry).unwrap();
+        remove_hook(&own, "PreToolUse").unwrap();
+        assert_eq!(fs::read_to_string(&own).unwrap().trim(), "{}");
+
         write(&file, "{ not json").unwrap();
         assert!(add_hook(&file, "PreToolUse", json!({})).is_err());
+        assert!(remove_hook(&file, "PreToolUse").is_err());
         assert_eq!(fs::read_to_string(&file).unwrap(), "{ not json", "a bad file must stay as it is");
+
+        let rules = dir.join("AGENTS.md");
+        write(&rules, "# Mine\n").unwrap();
+        add_rule(&rules).unwrap();
+        add_rule(&rules).unwrap();
+        assert_eq!(remove_rule(&rules), Ok(true));
+        assert_eq!(fs::read_to_string(&rules).unwrap(), "# Mine\n");
         fs::remove_dir_all(dir).unwrap();
     }
 }

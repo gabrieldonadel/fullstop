@@ -2,12 +2,12 @@
 
 Stops a headless agent machine before its disk is full.
 
-When free space goes below 10 GB, `fullstop`:
+When free space goes below a limit (default: 10 GB), `fullstop`:
 
 1. Freezes the child processes of the agent (builds, installs, tests).
 2. Blocks new shell commands, except commands that delete files.
 3. Tells the agent what to delete, largest first.
-4. Resumes the frozen processes when 12 GB is free again.
+4. Resumes the frozen processes when free space is 2 GB above the limit again.
 
 It never deletes files. The agent decides.
 
@@ -32,6 +32,8 @@ Use `fullstop install --no-service` on a machine with no service manager, then s
 | Command | Function |
 |---|---|
 | `fullstop install` | Starts the daemon and registers the hook in each agent harness. |
+| `fullstop uninstall` | Removes the daemon, the hooks, the rules and the settings. |
+| `fullstop config` | Shows the settings, or changes one setting. |
 | `fullstop watch` | Daemon. Polls the free space and freezes or resumes processes. |
 | `fullstop status` | Prints the free space and the suggested deletions. |
 | `fullstop hook` | Pre-tool hook. Exit code 2 and a reason on stderr while the disk is low. |
@@ -39,13 +41,31 @@ Use `fullstop install --no-service` on a machine with no service manager, then s
 
 ## Configuration
 
-| Variable | Default | Function |
+```sh
+fullstop config                  # show the settings
+fullstop config min-free-gb 20   # freeze below 20 GB free
+```
+
+A change applies immediately. No restart is necessary.
+
+| Setting | Default | Function |
 |---|---|---|
-| `FULLSTOP_MIN_FREE_GB` | `10` | Freeze and block below this free space. |
-| `FULLSTOP_RESUME_GB` | minimum + 2 | Resume at this free space. |
-| `FULLSTOP_INTERVAL_SECS` | `5` | Poll interval of the daemon. |
-| `FULLSTOP_PATH` | home directory | A path on the disk to guard. |
-| `FULLSTOP_AGENTS` | `claude,codex,gemini,cursor-agent,grok,opencode` | Agent process names. |
+| `min-free-gb` | `10` | Freeze and block below this free space. |
+| `resume-gb` | `min-free-gb` + 2 | Resume at this free space. |
+| `interval-secs` | `5` | Poll interval of the daemon. |
+| `path` | home directory | A path on the disk to guard. |
+| `agents` | `claude,codex,gemini,cursor-agent,grok,opencode` | Agent process names. |
+
+The settings are in `~/.config/fullstop/config`. An environment variable such as `FULLSTOP_MIN_FREE_GB` has priority over the file.
+
+## Uninstall
+
+```sh
+fullstop uninstall
+cargo uninstall fullstop
+```
+
+`fullstop uninstall` stops the daemon, resumes frozen processes, and removes the hooks, the rules and the settings. It keeps your other agent settings.
 
 ## Manual setup
 
@@ -133,8 +153,8 @@ If it reports LOW DISK, delete the suggested paths, then try the command again.
 | Hook with Claude Code input | Tested by hand with sample JSON. |
 | Hook in Codex, Gemini, Grok Build, Cursor | From the documentation only. Not run in a live harness. |
 | OpenCode plugin | Not tested. It uses the V1 plugin API. |
-| `install`, hooks and rules | Tested on macOS against a fake home directory. |
-| `install`, service start | Not run. The launchd file passes `plutil -lint`. systemd and Task Scheduler are not tested. |
+| `install`, `uninstall` and `config` | Tested on macOS against a fake home directory. |
+| `install` and `uninstall`, service steps | Not run. The launchd file passes `plutil -lint`. systemd and Task Scheduler are not tested. |
 
 ## Known limits
 
@@ -144,4 +164,3 @@ If it reports LOW DISK, delete the suggested paths, then try the command again.
 - MCP servers are children of the agent, so they are frozen too.
 - If the hook fails or times out, each harness permits the command.
 - Windows Task Scheduler stops a task after 72 hours by default.
-- There is no `uninstall` command.
