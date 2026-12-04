@@ -23,7 +23,8 @@ const USAGE: &str = "usage: fullstop <install [--no-service] | uninstall | confi
   hook     Pre-tool hook for agent harnesses. Blocks commands while space is low.
 
 settings (an environment variable such as FULLSTOP_MIN_FREE_GB has priority):
-  min-free-gb    freeze below this free space (default 10)
+  block-gb       block new commands below this free space (default: min-free-gb + 5)
+  min-free-gb    freeze running commands below this free space (default 10)
   resume-gb      resume at this free space (default: min-free-gb + 2)
   interval-secs  poll interval of the daemon (default 5)
   path           a path on the disk to guard (default: home directory)
@@ -31,6 +32,9 @@ settings (an environment variable such as FULLSTOP_MIN_FREE_GB has priority):
   auto-update    on or off (default on)";
 
 struct Cfg {
+    /// Below this, the hook blocks new commands. Never lower than `min_free`.
+    block: u64,
+    /// Below this, the daemon freezes running commands.
     min_free: u64,
     resume: u64,
     interval: Duration,
@@ -43,7 +47,7 @@ fn home() -> PathBuf {
     env::var_os("HOME").or_else(|| env::var_os("USERPROFILE")).map(PathBuf::from).unwrap_or_else(|| ".".into())
 }
 
-const SETTINGS: [&str; 6] = ["min-free-gb", "resume-gb", "interval-secs", "path", "agents", "auto-update"];
+const SETTINGS: [&str; 7] = ["block-gb", "min-free-gb", "resume-gb", "interval-secs", "path", "agents", "auto-update"];
 
 fn config_file() -> PathBuf {
     home().join(".config/fullstop/config")
@@ -58,10 +62,11 @@ fn setting(file: &str, key: &str) -> Option<String> {
 
 fn cfg() -> Cfg {
     let file = fs::read_to_string(config_file()).unwrap_or_default();
-    let num = |key, default| setting(&file, key).and_then(|v| v.parse().ok()).unwrap_or(default);
+    let num = |key, default: f64| setting(&file, key).and_then(|v| v.parse().ok()).unwrap_or(default);
     let min = num("min-free-gb", 10.0);
     let agents = setting(&file, "agents").unwrap_or_else(|| DEFAULT_AGENTS.into());
     Cfg {
+        block: (num("block-gb", min + 5.0).max(min) * GB as f64) as u64,
         min_free: (min * GB as f64) as u64,
         resume: (num("resume-gb", min + 2.0) * GB as f64) as u64,
         interval: Duration::from_secs_f64(num("interval-secs", 5.0).max(0.1)),
@@ -79,6 +84,7 @@ fn config(args: &[String]) -> Result<(), String> {
             let c = cfg();
             let gib = |bytes: u64| bytes as f64 / GB as f64;
             println!("min-free-gb    {}", gib(c.min_free));
+            println!("block-gb       {}", gib(c.block));
             println!("resume-gb      {}", gib(c.resume));
             println!("interval-secs  {}", c.interval.as_secs_f64());
             println!("path           {}", c.path.display());
@@ -322,19 +328,26 @@ fn suggestions() -> Vec<(u64, PathBuf)> {
     sized
 }
 
+/// First line of each low-disk message: what is blocked or frozen at this free space.
+fn low_disk_line(cfg: &Cfg, free: u64) -> String {
+    let state = if free < cfg.min_free {
+        "Running commands are frozen and new commands are blocked.".to_string()
+    } else {
+        format!("New commands are blocked. Below {}, running commands are frozen too.", gb(cfg.min_free))
+    };
+    format!("fullstop: LOW DISK. {} free on {} (limit {}).\n{state}", gb(free), cfg.path.display(), gb(cfg.block))
+}
+
 fn status_text(cfg: &Cfg, free: u64) -> String {
-    let path = cfg.path.display();
-    if free >= cfg.min_free {
-        return format!("fullstop: OK. {} free on {path} (minimum {}).", gb(free), gb(cfg.min_free));
+    if free >= cfg.block {
+        return format!("fullstop: OK. {} free on {} (limit {}).", gb(free), cfg.path.display(), gb(cfg.block));
     }
     let mut text = format!(
-        "fullstop: LOW DISK. {} free on {path} (minimum {}).\n\
-         Running commands are frozen. New commands are blocked, except commands that delete files.\n\
+        "{}\nOnly commands that delete or list files are permitted.\n\
          Delete files until {} is free. Work then continues automatically.\n\
          Suggested deletions (caches and build output, largest first):\n",
-        gb(free),
-        gb(cfg.min_free),
-        gb(cfg.resume)
+        low_disk_line(cfg, free),
+        gb(cfg.block)
     );
     for (size, path) in suggestions() {
         text += &format!("  {:>9}  {}\n", gb(size), path.display());
@@ -382,7 +395,7 @@ fn find_command(value: &serde_json::Value) -> Option<&str> {
 
 fn hook(cfg: &Cfg) -> ExitCode {
     let free = free(cfg);
-    if free >= cfg.min_free {
+    if free >= cfg.block {
         return ExitCode::SUCCESS;
     }
     let mut input = String::new();
@@ -397,14 +410,11 @@ fn hook(cfg: &Cfg) -> ExitCode {
             // seconds, and some harnesses stop a hook after 5 seconds.
             let exe = env::current_exe().map_or("fullstop".into(), |exe| exe.display().to_string());
             eprintln!(
-                "fullstop: LOW DISK. {} free on {} (minimum {}).\n\
-                 This command is blocked. Only commands that delete or list files are permitted.\n\
+                "{}\nThis command is blocked. Only commands that delete or list files are permitted.\n\
                  Run `{exe} status` to get the suggested deletions.\n\
                  Delete files until {} is free, then try the command again.",
-                gb(free),
-                cfg.path.display(),
-                gb(cfg.min_free),
-                gb(cfg.resume)
+                low_disk_line(cfg, free),
+                gb(cfg.block)
             );
             ExitCode::from(2)
         }

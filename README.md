@@ -2,12 +2,12 @@
 
 Stops a headless agent machine before its disk is full.
 
-When free space goes below a limit (default: 10 GB), `fullstop`:
+`fullstop` has two limits:
 
-1. Freezes the child processes of the agent (builds, installs, tests).
-2. Blocks new shell commands, except commands that delete files.
-3. Tells the agent what to delete, largest first.
-4. Resumes the frozen processes when free space is 2 GB above the limit again.
+1. **Below 15 GB free**, it blocks new shell commands, except commands that delete or list files. It tells the agent what to delete, largest first.
+2. **Below 10 GB free**, it also freezes the child processes of the agent (builds, installs, tests). It resumes them at 12 GB free.
+
+The agent usually gets the message at the first limit and cleans up, so the freeze is the last step.
 
 It never deletes files. The agent decides.
 
@@ -61,14 +61,15 @@ Use `fullstop install --no-service` on a machine with no service manager, then s
 
 ```sh
 fullstop config                  # show the settings
-fullstop config min-free-gb 20   # freeze below 20 GB free
+fullstop config min-free-gb 20   # freeze below 20 GB free, block below 25 GB free
 ```
 
 A change applies immediately. No restart is necessary.
 
 | Setting | Default | Function |
 |---|---|---|
-| `min-free-gb` | `10` | Freeze and block below this free space. |
+| `block-gb` | `min-free-gb` + 5 | Block new commands below this free space. |
+| `min-free-gb` | `10` | Freeze running commands below this free space. |
 | `resume-gb` | `min-free-gb` + 2 | Resume at this free space. |
 | `interval-secs` | `5` | Poll interval of the daemon. |
 | `path` | home directory | A path on the disk to guard. |

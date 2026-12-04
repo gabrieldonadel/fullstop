@@ -94,7 +94,7 @@ pub fn install(with_service: bool) -> Result<(), String> {
         println!("\nCodex CLI: run /hooks one time in Codex and approve the fullstop hook.");
     }
     println!("Restart agents that are running, so that they load the hook.");
-    println!("Change the limit: `fullstop config min-free-gb 20`.");
+    println!("Change the limits: `fullstop config min-free-gb 20`.");
     Ok(())
 }
 
