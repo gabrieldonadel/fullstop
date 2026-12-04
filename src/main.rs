@@ -345,22 +345,27 @@ fn status_text(cfg: &Cfg, free: u64) -> String {
 // ---------- hook ----------
 
 /// Commands that stay permitted while the disk is low.
-const CLEANUP: [&str; 22] = [
-    "rm", "rmdir", "del", "rd", "remove-item", "ls", "dir", "du", "df", "fullstop",
+const CLEANUP: &[&str] = &[
+    "rm", "rmdir", "del", "rd", "remove-item", "fullstop",
     "docker system prune", "docker image prune", "docker builder prune", "docker volume prune",
     "git clean", "git worktree remove", "git worktree prune", "cargo clean",
     "npm cache clean", "pnpm store prune", "yarn cache clean", "go clean",
+    // Commands that only read, so that the agent can look for large files.
+    "ls", "dir", "du", "df", "echo", "cat", "sort", "head", "tail", "grep", "wc",
 ];
 
 fn is_cleanup(command: &str) -> bool {
-    // No chaining: `rm x && npm install` must not pass.
-    if ["&&", "||", ";", "|", ">", "`", "$(", "\n"].iter().any(|op| command.contains(op)) {
+    // No chaining: `rm x && npm install` must not pass. A pipe is permitted
+    // when each part of it is permitted: `du -sh * | sort -h`.
+    if ["&&", "||", ";", ">", "`", "$(", "\n"].iter().any(|op| command.contains(op)) {
         return false;
     }
-    let words: Vec<String> = command.split_whitespace().map(str::to_lowercase).collect();
-    CLEANUP.iter().any(|allowed| {
-        let allowed: Vec<&str> = allowed.split(' ').collect();
-        words.len() >= allowed.len() && words.iter().zip(&allowed).all(|(w, a)| stem(w) == *a)
+    command.split('|').all(|part| {
+        let words: Vec<String> = part.split_whitespace().map(str::to_lowercase).collect();
+        CLEANUP.iter().any(|allowed| {
+            let allowed: Vec<&str> = allowed.split(' ').collect();
+            words.len() >= allowed.len() && words.iter().zip(&allowed).all(|(w, a)| stem(w) == *a)
+        })
     })
 }
 
@@ -388,7 +393,19 @@ fn hook(cfg: &Cfg) -> ExitCode {
         Some(command) if !is_cleanup(command) => {
             // Exit code 2 with the reason on stderr is the block signal in
             // Claude Code, Codex, Gemini CLI, Cursor and Grok Build.
-            eprintln!("{}", status_text(cfg, free));
+            // The message has no suggestion list: the scan of the caches takes many
+            // seconds, and some harnesses stop a hook after 5 seconds.
+            let exe = env::current_exe().map_or("fullstop".into(), |exe| exe.display().to_string());
+            eprintln!(
+                "fullstop: LOW DISK. {} free on {} (minimum {}).\n\
+                 This command is blocked. Only commands that delete or list files are permitted.\n\
+                 Run `{exe} status` to get the suggested deletions.\n\
+                 Delete files until {} is free, then try the command again.",
+                gb(free),
+                cfg.path.display(),
+                gb(cfg.min_free),
+                gb(cfg.resume)
+            );
             ExitCode::from(2)
         }
         _ => ExitCode::SUCCESS,
@@ -464,10 +481,10 @@ mod tests {
 
     #[test]
     fn permits_only_plain_cleanup_commands() {
-        for ok in ["rm -rf node_modules", "/bin/rm -rf x", "cargo clean", "docker system prune -af", "fullstop status"] {
+        for ok in ["rm -rf node_modules", "/bin/rm -rf x", "cargo clean", "docker system prune -af", "fullstop status", "du -sh . | sort -h | tail -5", "echo hi"] {
             assert!(is_cleanup(ok), "{ok}");
         }
-        for bad in ["npm install", "rm -rf x && npm install", "cargo build", "docker run x", "echo $(rm x)"] {
+        for bad in ["npm install", "rm -rf x && npm install", "cargo build", "docker run x", "echo $(rm x)", "du -sh . | xargs rm", "echo x > big", "rm x || npm i"] {
             assert!(!is_cleanup(bad), "{bad}");
         }
     }

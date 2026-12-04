@@ -81,6 +81,7 @@ The settings are in `~/.config/fullstop/config`. An environment variable such as
 
 The daemon looks for a new release when it starts, and then one time each day. It downloads the new binary, runs it to check it, replaces the old binary, and restarts itself.
 
+- On macOS, the daemon log is `~/Library/Logs/fullstop.log`. On Linux, use `journalctl --user -u fullstop`.
 - It does not update while processes are frozen or while the disk is low.
 - `fullstop update` does the update immediately.
 - `fullstop config auto-update off` stops the automatic updates.

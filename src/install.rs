@@ -7,7 +7,7 @@ use std::path::Path;
 use std::process::Command;
 use std::{env, fs};
 
-const RULE_START: &str = "\n## fullstop\n";
+const RULE_START: &str = "## fullstop\n";
 const RULE_END: &str = "delete the suggested paths, then try the command again.\n";
 
 /// The rule names the full path, because the binary is possibly not on the PATH of the agent.
@@ -206,14 +206,17 @@ fn add_rule(path: &Path, exe: &str) -> Result<(), String> {
     if text.contains(RULE_START) {
         return Ok(());
     }
-    write(path, &(text + &rule(exe)))
+    let blank_line = if text.is_empty() { "" } else { "\n" };
+    write(path, &format!("{text}{blank_line}{}", rule(exe)))
 }
 
 fn remove_rule(path: &Path) -> Result<bool, String> {
     let text = fs::read_to_string(path).unwrap_or_default();
     let Some(start) = text.find(RULE_START) else { return Ok(false) };
     let Some(end) = text[start..].find(RULE_END) else { return Ok(false) };
-    let rest = format!("{}{}", &text[..start], &text[start + end + RULE_END.len()..]);
+    let before = &text[..start];
+    let before = before.strip_suffix('\n').unwrap_or(before); // the blank line that install added
+    let rest = format!("{before}{}", &text[start + end + RULE_END.len()..]);
     if rest.trim().is_empty() {
         return remove_file(path); // install created this file
     }
@@ -236,7 +239,9 @@ fn install_service(exe: &Path, home: &Path) -> Result<(), String> {
     let manual = |e: String| format!("{e}. Start it by hand: `{exe} watch`");
     if cfg!(target_os = "macos") {
         let plist = home.join(PLIST);
-        let xml_exe = exe.replace('&', "&amp;").replace('<', "&lt;");
+        let xml = |s: String| s.replace('&', "&amp;").replace('<', "&lt;");
+        let xml_exe = xml(exe.clone());
+        let xml_log = xml(home.join("Library/Logs/fullstop.log").display().to_string());
         write(
             &plist,
             &format!(
@@ -247,6 +252,7 @@ fn install_service(exe: &Path, home: &Path) -> Result<(), String> {
   <key>ProgramArguments</key><array><string>{xml_exe}</string><string>watch</string></array>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
+  <key>StandardErrorPath</key><string>{xml_log}</string>
 </dict></plist>
 "#
             ),
