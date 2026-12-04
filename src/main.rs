@@ -1,4 +1,5 @@
 mod freeze;
+mod install;
 
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
@@ -9,8 +10,9 @@ use std::{env, fs};
 use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
 const GB: u64 = 1 << 30;
-const USAGE: &str = "usage: diskguard <watch | status | resume | hook>
+const USAGE: &str = "usage: diskguard <install [--no-service] | watch | status | resume | hook>
 
+  install  Sets up everything: starts the daemon and registers the hook in each agent.
   watch    Daemon. Freezes the child processes of agents when free space is low.
   status   Prints the free space and the suggested deletions.
   resume   Resumes all child processes of agents (use after a daemon crash).
@@ -319,6 +321,12 @@ fn main() -> ExitCode {
         Some("status") => println!("{}", status_text(&cfg, free(&cfg))),
         Some("resume") => resume(&cfg),
         Some("hook") => return hook(&cfg),
+        Some("install") => {
+            if let Err(error) = install::install(!args.contains(&"--no-service".to_string())) {
+                eprintln!("diskguard: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
         _ => {
             eprintln!("{USAGE}");
             return ExitCode::from(64);

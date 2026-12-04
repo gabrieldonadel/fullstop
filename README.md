@@ -14,13 +14,24 @@ It never deletes files. The agent decides.
 ## Install
 
 ```sh
-cargo install --path .
+cargo install --git https://github.com/gabrieldonadel/diskguard
+diskguard install
 ```
+
+`diskguard install` does the full setup. It is safe to run again.
+
+- It starts the daemon as a service: systemd on Linux, launchd on macOS, Task Scheduler on Windows.
+- It registers the hook in each agent harness that it finds: Claude Code, Codex CLI, Gemini CLI, Grok Build, Cursor, OpenCode.
+- It adds the diskguard rule to the instruction file of each harness.
+- It keeps your other settings and writes a `.diskguard-bak` copy of each settings file that it changes.
+
+Use `diskguard install --no-service` on a machine with no service manager, then start `diskguard watch` yourself.
 
 ## Commands
 
 | Command | Function |
 |---|---|
+| `diskguard install` | Starts the daemon and registers the hook in each agent harness. |
 | `diskguard watch` | Daemon. Polls the free space and freezes or resumes processes. |
 | `diskguard status` | Prints the free space and the suggested deletions. |
 | `diskguard hook` | Pre-tool hook. Exit code 2 and a reason on stderr while the disk is low. |
@@ -36,7 +47,11 @@ cargo install --path .
 | `DISKGUARD_PATH` | home directory | A path on the disk to guard. |
 | `DISKGUARD_AGENTS` | `claude,codex,gemini,cursor-agent,grok,opencode` | Agent process names. |
 
-## 1. Start the daemon
+## Manual setup
+
+`diskguard install` does these three steps for you.
+
+### 1. Start the daemon
 
 **Linux** (`~/.config/systemd/user/diskguard.service`, then `systemctl --user enable --now diskguard`):
 
@@ -69,7 +84,7 @@ WantedBy=default.target
 schtasks /Create /TN diskguard /SC ONLOGON /TR "%USERPROFILE%\.cargo\bin\diskguard.exe watch"
 ```
 
-## 2. Register the hook
+### 2. Register the hook
 
 The hook is the same command for each harness. It reads the tool call as JSON on stdin.
 
@@ -99,7 +114,7 @@ The hook is the same command for each harness. It reads the tool call as JSON on
 
 **OpenCode**: copy `contrib/opencode-diskguard.js` to `~/.config/opencode/plugins/`.
 
-## 3. Add the rule to the instruction file
+### 3. Add the rule to the instruction file
 
 Add this to `AGENTS.md`, `CLAUDE.md`, and `GEMINI.md`. It covers a command that is frozen while the agent waits for it.
 
@@ -118,6 +133,8 @@ If it reports LOW DISK, delete the suggested paths, then try the command again.
 | Hook with Claude Code input | Tested by hand with sample JSON. |
 | Hook in Codex, Gemini, Grok Build, Cursor | From the documentation only. Not run in a live harness. |
 | OpenCode plugin | Not tested. It uses the V1 plugin API. |
+| `install`, hooks and rules | Tested on macOS against a fake home directory. |
+| `install`, service start | Not run. The launchd file passes `plutil -lint`. systemd and Task Scheduler are not tested. |
 
 ## Known limits
 
@@ -126,3 +143,5 @@ If it reports LOW DISK, delete the suggested paths, then try the command again.
 - Writers outside the agent process tree (for example the Docker daemon) are not frozen.
 - MCP servers are children of the agent, so they are frozen too.
 - If the hook fails or times out, each harness permits the command.
+- Windows Task Scheduler stops a task after 72 hours by default.
+- There is no `uninstall` command.
