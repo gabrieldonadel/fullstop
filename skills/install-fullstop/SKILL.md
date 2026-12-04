@@ -47,7 +47,7 @@ The output must start with `fullstop: OK` or `fullstop: LOW DISK`.
 
 - Agents that are running must be restarted to load the hook. This includes the agent that runs this skill.
 - Codex CLI users must run `/hooks` one time and approve the fullstop hook.
-- By default, new commands are blocked below 15 GB free, and running commands are frozen below 10 GB free. `fullstop config min-free-gb 20` moves the two limits. Do not change them unless the user asks.
+- By default, new commands are blocked below 10 GB free, and running commands are frozen below 3 GB free. `fullstop config min-free-gb 5` moves the two limits. Do not change them unless the user asks.
 - `fullstop uninstall` removes everything.
 
 ## Rules

@@ -18,13 +18,13 @@ const USAGE: &str = "usage: fullstop <install [--no-service] | uninstall | confi
   config     Shows the settings. `fullstop config min-free-gb 20` changes one setting.
   update     Installs the latest release now. The daemon also does this one time each day.
   watch    Daemon. Freezes the child processes of agents when free space is low.
-  status   Prints the free space and the suggested deletions.
+  status   Prints the free space. When space is low, or with --list, also the suggested deletions.
   resume   Resumes all child processes of agents (use after a daemon crash).
   hook     Pre-tool hook for agent harnesses. Blocks commands while space is low.
 
 settings (an environment variable such as FULLSTOP_MIN_FREE_GB has priority):
-  block-gb       block new commands below this free space (default: min-free-gb + 5)
-  min-free-gb    freeze running commands below this free space (default 10)
+  block-gb       block new commands below this free space (default: min-free-gb + 7)
+  min-free-gb    freeze running commands below this free space (default 3)
   resume-gb      resume at this free space (default: min-free-gb + 2)
   interval-secs  poll interval of the daemon (default 5)
   path           a path on the disk to guard (default: home directory)
@@ -63,10 +63,10 @@ fn setting(file: &str, key: &str) -> Option<String> {
 fn cfg() -> Cfg {
     let file = fs::read_to_string(config_file()).unwrap_or_default();
     let num = |key, default: f64| setting(&file, key).and_then(|v| v.parse().ok()).unwrap_or(default);
-    let min = num("min-free-gb", 10.0);
+    let min = num("min-free-gb", 3.0);
     let agents = setting(&file, "agents").unwrap_or_else(|| DEFAULT_AGENTS.into());
     Cfg {
-        block: (num("block-gb", min + 5.0).max(min) * GB as f64) as u64,
+        block: (num("block-gb", min + 7.0).max(min) * GB as f64) as u64,
         min_free: (min * GB as f64) as u64,
         resume: (num("resume-gb", min + 2.0) * GB as f64) as u64,
         interval: Duration::from_secs_f64(num("interval-secs", 5.0).max(0.1)),
@@ -285,9 +285,33 @@ const HOME_CACHES: [&str; 16] = [
     "AppData/Local/pnpm/store",
     "AppData/Local/Temp",
 ];
+/// Trash directories, relative to the home directory. The command deletes the content.
+// ponytail: no Windows Recycle Bin. It needs `Clear-RecycleBin`; add it if Windows machines use the bin.
+const TRASH: [&str; 2] = [".Trash", ".local/share/Trash"];
 /// Build output directories to find below the current directory.
 const WORKSPACE_DIRS: [&str; 4] = ["node_modules", "target", ".next", "DerivedData"];
 const SCAN_DEPTH: usize = 4;
+/// Directories below the home directory that the worktree search does not enter.
+const NO_WORKTREES: [&str; 14] = [
+    "Library", "AppData", "node_modules", "target", "Pods", ".git", ".Trash", ".cache", ".npm", ".cargo", ".rustup",
+    ".gradle", ".m2", ".local",
+];
+const WORKTREE_SCAN_DEPTH: usize = 5;
+/// A worktree with no uncommitted changes and no git activity for this time is safe to remove.
+const OLD_WORKTREE_DAYS: u64 = 14;
+
+struct Suggestion {
+    size: u64,
+    /// The command to run, or only the path when the agent must check first.
+    action: String,
+    note: String,
+    safe: bool,
+}
+
+fn quote(path: &Path) -> String {
+    let path = path.display().to_string();
+    if path.contains(' ') { format!("\"{path}\"") } else { path }
+}
 
 fn dir_size(path: &Path) -> u64 {
     // ponytail: sums file lengths, not allocated blocks. Sparse files read too large.
@@ -315,17 +339,90 @@ fn find_build_dirs(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
     }
 }
 
-fn suggestions() -> Vec<(u64, PathBuf)> {
-    let home = home();
-    let mut paths: Vec<PathBuf> = HOME_CACHES.iter().map(|c| home.join(c)).collect();
-    if let Ok(cwd) = env::current_dir() {
-        find_build_dirs(&cwd, SCAN_DEPTH, &mut paths);
+/// The main repository of a linked git worktree. A linked worktree has a `.git`
+/// file (not a directory) that points into `<main>/.git/worktrees/<name>`.
+fn worktree_main(dir: &Path) -> Option<(PathBuf, PathBuf)> {
+    let text = fs::read_to_string(dir.join(".git")).ok()?;
+    let git_dir = text.trim().strip_prefix("gitdir:")?.trim().replace('\\', "/");
+    let (main, _) = git_dir.split_once("/.git/worktrees/")?;
+    Some((PathBuf::from(main), PathBuf::from(&git_dir)))
+}
+
+fn find_worktrees(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !entry.file_type().is_ok_and(|t| t.is_dir()) || NO_WORKTREES.contains(&name.as_str()) {
+            continue;
+        }
+        if worktree_main(&entry.path()).is_some() {
+            out.push(entry.path());
+        } else if depth > 0 {
+            find_worktrees(&entry.path(), depth - 1, out);
+        }
     }
-    let mut sized: Vec<(u64, PathBuf)> =
-        paths.into_iter().map(|p| (dir_size(&p), p)).filter(|(size, _)| *size >= GB / 10).collect();
-    sized.sort_by(|a, b| b.0.cmp(&a.0));
-    sized.truncate(10);
-    sized
+}
+
+struct Worktree {
+    main: PathBuf,
+    dirty: bool,
+    idle_days: u64,
+}
+
+fn inspect_worktree(dir: &Path) -> Option<Worktree> {
+    let (main, git_dir) = worktree_main(dir)?;
+    // Read the times before `git status`, and tell git not to write the index.
+    // ponytail: "last use" is the last commit, checkout or `git add`. An edit that
+    // is not staged does not count, but it makes the worktree dirty.
+    let last_use = ["logs/HEAD", "HEAD", "index"]
+        .iter()
+        .filter_map(|file| fs::metadata(git_dir.join(file)).and_then(|m| m.modified()).ok())
+        .max()?;
+    let idle_days = last_use.elapsed().map_or(0, |idle| idle.as_secs() / 86_400);
+    let status = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["--no-optional-locks", "status", "--porcelain"])
+        .output();
+    // If git cannot tell, the worktree counts as dirty.
+    let dirty = !status.is_ok_and(|out| out.status.success() && out.stdout.is_empty());
+    Some(Worktree { main, dirty, idle_days })
+}
+
+fn suggestions() -> Vec<Suggestion> {
+    let home = home();
+    let item = |path: PathBuf, action: String, note: String, safe| (path, Suggestion { size: 0, action, note, safe });
+    let mut caches: Vec<PathBuf> = HOME_CACHES.iter().map(|c| home.join(c)).collect();
+    if let Ok(cwd) = env::current_dir() {
+        find_build_dirs(&cwd, SCAN_DEPTH, &mut caches);
+    }
+    let mut all: Vec<(PathBuf, Suggestion)> =
+        caches.into_iter().map(|p| item(p.clone(), format!("rm -rf {}", quote(&p)), "cache".into(), true)).collect();
+    for trash in TRASH.map(|t| home.join(t)) {
+        all.push(item(trash.clone(), format!("rm -rf {}/*", quote(&trash)), "trash".into(), true));
+    }
+    let mut worktrees = Vec::new();
+    find_worktrees(&home, WORKTREE_SCAN_DEPTH, &mut worktrees);
+    for dir in worktrees {
+        let Some(tree) = inspect_worktree(&dir) else { continue };
+        let safe = !tree.dirty && tree.idle_days >= OLD_WORKTREE_DAYS;
+        let action = if safe {
+            format!("git -C {} worktree remove {}", quote(&tree.main), quote(&dir))
+        } else {
+            quote(&dir)
+        };
+        let changes = if tree.dirty { "uncommitted changes, " } else { "" };
+        all.push(item(dir, action, format!("worktree, {changes}last use {} days ago", tree.idle_days), safe));
+    }
+    // The size scan is most of the time, so each candidate gets its own thread.
+    std::thread::scope(|scope| {
+        for (path, suggestion) in &mut all {
+            scope.spawn(move || suggestion.size = dir_size(path));
+        }
+    });
+    let mut all: Vec<Suggestion> = all.into_iter().map(|(_, s)| s).filter(|s| s.size >= GB / 10).collect();
+    all.sort_by(|a, b| b.size.cmp(&a.size));
+    all
 }
 
 /// First line of each low-disk message: what is blocked or frozen at this free space.
@@ -338,21 +435,35 @@ fn low_disk_line(cfg: &Cfg, free: u64) -> String {
     format!("fullstop: LOW DISK. {} free on {} (limit {}).\n{state}", gb(free), cfg.path.display(), gb(cfg.block))
 }
 
-fn status_text(cfg: &Cfg, free: u64) -> String {
+fn suggestion_text() -> String {
+    let all = suggestions();
+    let list = |safe: bool, max: usize| -> String {
+        let lines = all.iter().filter(|s| s.safe == safe).take(max);
+        lines.map(|s| format!("  {:>9}  {}   ({})\n", gb(s.size), s.action, s.note)).collect()
+    };
+    let (safe, check) = (list(true, 10), list(false, 5));
+    let mut text = String::new();
+    if !safe.is_empty() {
+        text += &format!("Safe to delete, largest first. Run the command:\n{safe}");
+    }
+    if !check.is_empty() {
+        text += &format!("Check first. These worktrees possibly contain work that is not saved:\n{check}");
+    }
+    text + "Also consider: docker system prune, old log files."
+}
+
+fn status_text(cfg: &Cfg, free: u64, list_always: bool) -> String {
     if free >= cfg.block {
-        return format!("fullstop: OK. {} free on {} (limit {}).", gb(free), cfg.path.display(), gb(cfg.block));
+        let ok = format!("fullstop: OK. {} free on {} (limit {}).", gb(free), cfg.path.display(), gb(cfg.block));
+        return if list_always { format!("{ok}\n{}", suggestion_text()) } else { ok };
     }
-    let mut text = format!(
+    format!(
         "{}\nOnly commands that delete or list files are permitted.\n\
-         Delete files until {} is free. Work then continues automatically.\n\
-         Suggested deletions (caches and build output, largest first):\n",
+         Delete files until {} is free. Work then continues automatically.\n{}",
         low_disk_line(cfg, free),
-        gb(cfg.block)
-    );
-    for (size, path) in suggestions() {
-        text += &format!("  {:>9}  {}\n", gb(size), path.display());
-    }
-    text + "Also consider: docker system prune, old git worktrees, old log files."
+        gb(cfg.block),
+        suggestion_text()
+    )
 }
 
 // ---------- hook ----------
@@ -374,7 +485,11 @@ fn is_cleanup(command: &str) -> bool {
         return false;
     }
     command.split('|').all(|part| {
-        let words: Vec<String> = part.split_whitespace().map(str::to_lowercase).collect();
+        let mut words: Vec<&str> = part.split_whitespace().collect();
+        if words.len() > 2 && stem(words[0]) == "git" && words[1] == "-C" {
+            words.drain(1..3); // `git -C <repo> worktree remove <path>`
+        }
+        let words: Vec<String> = words.into_iter().map(str::to_lowercase).collect();
         CLEANUP.iter().any(|allowed| {
             let allowed: Vec<&str> = allowed.split(' ').collect();
             words.len() >= allowed.len() && words.iter().zip(&allowed).all(|(w, a)| stem(w) == *a)
@@ -427,7 +542,7 @@ fn main() -> ExitCode {
     let cfg = cfg();
     match args.first().map(String::as_str) {
         Some("watch") => watch(&cfg),
-        Some("status") => println!("{}", status_text(&cfg, free(&cfg))),
+        Some("status") => println!("{}", status_text(&cfg, free(&cfg), args.contains(&"--list".to_string()))),
         Some("resume") => resume(&cfg),
         Some("hook") => return hook(&cfg),
         Some("install") | Some("config") => {
@@ -491,12 +606,38 @@ mod tests {
 
     #[test]
     fn permits_only_plain_cleanup_commands() {
-        for ok in ["rm -rf node_modules", "/bin/rm -rf x", "cargo clean", "docker system prune -af", "fullstop status", "du -sh . | sort -h | tail -5", "echo hi"] {
+        for ok in ["rm -rf node_modules", "/bin/rm -rf x", "cargo clean", "docker system prune -af", "fullstop status", "du -sh . | sort -h | tail -5", "echo hi", "git -C /repo worktree remove /repo-wt"] {
             assert!(is_cleanup(ok), "{ok}");
         }
-        for bad in ["npm install", "rm -rf x && npm install", "cargo build", "docker run x", "echo $(rm x)", "du -sh . | xargs rm", "echo x > big", "rm x || npm i"] {
+        for bad in ["npm install", "rm -rf x && npm install", "cargo build", "docker run x", "echo $(rm x)", "du -sh . | xargs rm", "echo x > big", "rm x || npm i", "git -C /repo push", "git -c alias.x=!y worktree remove z"] {
             assert!(!is_cleanup(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn inspects_a_git_worktree() {
+        let dir = env::temp_dir().join(format!("fullstop-wt-{}", std::process::id()));
+        let (main, tree) = (dir.join("main"), dir.join("tree"));
+        fs::create_dir_all(&main).unwrap();
+        let git = |cwd: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git").arg("-C").arg(cwd).args(args).output().unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        git(&main, &["init", "-q"]);
+        git(&main, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "x"]);
+        git(&main, &["worktree", "add", "-q", tree.to_str().unwrap()]);
+
+        let mut found = Vec::new();
+        find_worktrees(&dir, 2, &mut found);
+        assert_eq!(found, [tree.clone()], "only the linked worktree, not the main repository");
+        let state = inspect_worktree(&tree).unwrap();
+        assert!(!state.dirty);
+        assert_eq!(state.idle_days, 0);
+        assert_eq!(fs::canonicalize(&state.main).unwrap(), fs::canonicalize(&main).unwrap());
+
+        fs::write(tree.join("new-file"), "x").unwrap();
+        assert!(inspect_worktree(&tree).unwrap().dirty);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

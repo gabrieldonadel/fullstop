@@ -4,12 +4,21 @@ Stops a headless agent machine before its disk is full.
 
 `fullstop` has two limits:
 
-1. **Below 15 GB free**, it blocks new shell commands, except commands that delete or list files. It tells the agent what to delete, largest first.
-2. **Below 10 GB free**, it also freezes the child processes of the agent (builds, installs, tests). It resumes them at 12 GB free.
+1. **Below 10 GB free**, it blocks new shell commands, except commands that delete or list files. It tells the agent what to delete, largest first.
+2. **Below 3 GB free**, it also freezes the child processes of the agent (builds, installs, tests). It resumes them at 5 GB free.
 
 The agent usually gets the message at the first limit and cleans up, so the freeze is the last step.
 
 It never deletes files. The agent decides.
+
+## Suggested deletions
+
+`fullstop status --list` shows the list at any time. It has two groups:
+
+- **Safe to delete**, each with the command to run: caches, build output, the trash, and git worktrees that have no uncommitted changes and no git activity for 14 days.
+- **Check first**: git worktrees with uncommitted changes or recent activity. The list shows the path only, with no command.
+
+The scan looks for worktrees up to 5 directory levels below the home directory. The Windows Recycle Bin is not included.
 
 ## Install
 
@@ -53,7 +62,7 @@ Use `fullstop install --no-service` on a machine with no service manager, then s
 | `fullstop config` | Shows the settings, or changes one setting. |
 | `fullstop update` | Installs the latest release now. |
 | `fullstop watch` | Daemon. Polls the free space and freezes or resumes processes. |
-| `fullstop status` | Prints the free space and the suggested deletions. |
+| `fullstop status` | Prints the free space. When space is low, or with `--list`, also the suggested deletions. |
 | `fullstop hook` | Pre-tool hook. Exit code 2 and a reason on stderr while the disk is low. |
 | `fullstop resume` | Resumes all child processes of agents. Use it after a daemon crash. |
 
@@ -61,15 +70,16 @@ Use `fullstop install --no-service` on a machine with no service manager, then s
 
 ```sh
 fullstop config                  # show the settings
-fullstop config min-free-gb 20   # freeze below 20 GB free, block below 25 GB free
+fullstop config min-free-gb 5    # freeze below 5 GB free, block below 12 GB free
+fullstop config block-gb 20      # block below 20 GB free
 ```
 
 A change applies immediately. No restart is necessary.
 
 | Setting | Default | Function |
 |---|---|---|
-| `block-gb` | `min-free-gb` + 5 | Block new commands below this free space. |
-| `min-free-gb` | `10` | Freeze running commands below this free space. |
+| `block-gb` | `min-free-gb` + 7 | Block new commands below this free space. |
+| `min-free-gb` | `3` | Freeze running commands below this free space. |
 | `resume-gb` | `min-free-gb` + 2 | Resume at this free space. |
 | `interval-secs` | `5` | Poll interval of the daemon. |
 | `path` | home directory | A path on the disk to guard. |
