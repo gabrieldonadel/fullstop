@@ -171,7 +171,7 @@ If it reports LOW DISK, delete the suggested paths, then try the command again.
 | Hook in Codex, Gemini, Grok Build, Cursor | From the documentation only. Not run in a live harness. |
 | OpenCode plugin | Not tested. It uses the V1 plugin API. |
 | `install`, `uninstall` and `config` | Tested on macOS against a fake home directory. |
-| `install` and `uninstall`, service steps | Not run. The launchd file passes `plutil -lint`. systemd and Task Scheduler are not tested. |
+| Install script and service steps | Tested in the release workflow on Linux, macOS and Windows: download, daemon start, hook registration, uninstall. |
 
 ## Known limits
 
