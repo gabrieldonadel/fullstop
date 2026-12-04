@@ -113,7 +113,8 @@ If it reports LOW DISK, delete the suggested paths, then try the command again.
 | Part | Status |
 |---|---|
 | Freeze and resume, macOS | Tested: unit test and a manual end-to-end run. |
-| Freeze and resume, Linux and Windows | Compiles. The CI workflow runs the test. |
+| Freeze and resume, Linux | Tested in CI: the test reads the stopped state. |
+| Freeze and resume, Windows | Tested in CI: the test checks only that Windows accepts the calls. |
 | Hook with Claude Code input | Tested by hand with sample JSON. |
 | Hook in Codex, Gemini, Grok Build, Cursor | From the documentation only. Not run in a live harness. |
 | OpenCode plugin | Not tested. It uses the V1 plugin API. |
