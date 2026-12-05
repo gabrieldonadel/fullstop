@@ -31,7 +31,9 @@ settings (an environment variable such as FULLSTOP_MIN_FREE_GB has priority):
   agents         comma-separated agent process names
   also-freeze    comma-separated texts. A process with an argument that ends with one
                  of them is frozen too (default: GradleDaemon,KotlinCompileDaemon)
-  auto-update    on or off (default on)";
+  auto-update    on or off (default on)
+  background-key-agents  agents in tmux that get the Ctrl+B key when their command is
+                 frozen, so that they do not wait (default: claude; `none` turns it off)";
 
 struct Cfg {
     /// Below this, the hook blocks new commands. Never lower than `min_free`.
@@ -45,14 +47,16 @@ struct Cfg {
     /// Lowercase texts that mark build daemons, which run outside the process tree of the agent.
     also_freeze: Vec<String>,
     auto_update: bool,
+    /// Agents that get the "move to background" key through tmux when their command is frozen.
+    background_key_agents: Vec<String>,
 }
 
 fn home() -> PathBuf {
     env::var_os("HOME").or_else(|| env::var_os("USERPROFILE")).map(PathBuf::from).unwrap_or_else(|| ".".into())
 }
 
-const SETTINGS: [&str; 8] =
-    ["block-gb", "min-free-gb", "resume-gb", "interval-secs", "path", "agents", "also-freeze", "auto-update"];
+const SETTINGS: [&str; 9] =
+    ["block-gb", "min-free-gb", "resume-gb", "interval-secs", "path", "agents", "also-freeze", "auto-update", "background-key-agents"];
 
 fn config_file() -> PathBuf {
     home().join(".config/fullstop/config")
@@ -89,6 +93,7 @@ fn cfg() -> Cfg {
         agents: list(&agents),
         also_freeze: list(&setting(&file, "also-freeze").unwrap_or_else(|| DEFAULT_ALSO_FREEZE.into())),
         auto_update: setting(&file, "auto-update").as_deref() != Some("off"),
+        background_key_agents: list(&setting(&file, "background-key-agents").unwrap_or_else(|| "claude".into())),
     }
 }
 
@@ -107,6 +112,7 @@ fn config(args: &[String]) -> Result<(), String> {
             println!("agents         {}", c.agents.join(","));
             println!("also-freeze    {}", c.also_freeze.join(","));
             println!("auto-update    {}", if c.auto_update { "on" } else { "off" });
+            println!("background-key-agents  {}", c.background_key_agents.join(","));
             Ok(())
         }
         [key, value] if SETTINGS.contains(&key.as_str()) => {
@@ -157,11 +163,17 @@ const DEFAULT_AGENTS: &str = "claude,codex,gemini,cursor-agent,grok,opencode";
 /// Runtimes that start an agent as a script: `node /usr/local/bin/gemini`.
 const RUNTIMES: [&str; 3] = ["node", "bun", "deno"];
 
+#[derive(Default)]
 struct Proc {
     pid: u32,
     parent: Option<u32>,
     name: String,
     cmd: Vec<String>,
+    exe: Option<PathBuf>,
+    /// Start time, in seconds since the Unix epoch.
+    started: u64,
+    /// The tmux pane that the process runs in: (socket, pane id, PID of the tmux server).
+    tmux: Option<(String, String, u32)>,
 }
 
 fn stem(s: &str) -> String {
@@ -221,7 +233,11 @@ fn targets(procs: &[Proc], agents: &[String], also_freeze: &[String]) -> Vec<u32
 
 fn snapshot() -> Vec<Proc> {
     let Ok(mut sys) = System::new() else { return Vec::new() };
-    let kind = ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always).without_tasks();
+    let kind = ProcessRefreshKind::nothing()
+        .with_cmd(UpdateKind::Always)
+        .with_exe(UpdateKind::Always)
+        .with_environ(UpdateKind::Always)
+        .without_tasks();
     sys.refresh_processes_specifics(ProcessesToUpdate::All, true, kind);
     sys.processes()
         .values()
@@ -230,8 +246,51 @@ fn snapshot() -> Vec<Proc> {
             parent: p.parent().map(|pid| pid.as_u32()),
             name: p.name().to_string_lossy().into_owned(),
             cmd: p.cmd().iter().map(|a| a.to_string_lossy().into_owned()).collect(),
+            exe: p.exe().map(Path::to_path_buf),
+            started: p.start_time(),
+            tmux: tmux_pane(p.environ()),
         })
         .collect()
+}
+
+/// Reads `TMUX=<socket>,<server pid>,<session>` and `TMUX_PANE=%<n>` from the environment of a process.
+fn tmux_pane(environ: &[std::ffi::OsString]) -> Option<(String, String, u32)> {
+    let var = |name: &str| environ.iter().find_map(|v| v.to_str()?.strip_prefix(name).map(str::to_string));
+    let tmux = var("TMUX=")?;
+    let mut parts = tmux.split(',');
+    Some((parts.next()?.to_string(), var("TMUX_PANE=")?, parts.next()?.parse().ok()?))
+}
+
+/// A request to send the "move to background" key to an agent in a tmux pane.
+struct KeyRequest {
+    due: Instant,
+    tmux: PathBuf,
+    socket: String,
+    pane: String,
+}
+
+/// Claude Code shows its "run in background" key only after a command runs for some seconds.
+const BACKGROUND_KEY: &str = "C-b";
+const BACKGROUND_KEY_MIN_AGE: u64 = 15;
+
+/// An agent waits for a frozen command until the tool time limit of its harness.
+/// The Claude Code terminal UI has a key that moves the command that runs to the
+/// background. The tool call then returns immediately, the agent gets the fullstop
+/// message, and the command stays paused and is not lost. For an agent in a tmux
+/// pane, tmux can send that key. Returns one request for each such agent.
+fn background_requests(procs: &[Proc], frozen: &[u32], key_agents: &[String], now: u64) -> Vec<KeyRequest> {
+    let mut requests = Vec::new();
+    for agent in procs.iter().filter(|p| key_agents.contains(&stem(&p.name))) {
+        let Some((socket, pane, server)) = &agent.tmux else { continue };
+        // The newest frozen shell of the agent is the tool call that it waits for.
+        let newest = procs.iter().filter(|p| p.parent == Some(agent.pid) && frozen.contains(&p.pid)).map(|p| p.started).max();
+        let Some(started) = newest else { continue };
+        // The tmux server is possibly not on the PATH of the daemon, so use its binary.
+        let tmux = procs.iter().find(|p| p.pid == *server).and_then(|p| p.exe.clone()).unwrap_or_else(|| "tmux".into());
+        let wait = (started + BACKGROUND_KEY_MIN_AGE).saturating_sub(now);
+        requests.push(KeyRequest { due: Instant::now() + Duration::from_secs(wait), tmux, socket: socket.clone(), pane: pane.clone() });
+    }
+    requests
 }
 
 // ---------- watch / resume ----------
@@ -247,6 +306,7 @@ fn watch(cfg: &Cfg) -> ! {
     // Processes that start later are not frozen: the hook gates those, and the
     // cleanup commands of the agent must run. Re-scan on each poll if writers escape.
     let mut frozen: Option<Vec<u32>> = None;
+    let mut key_requests: Vec<KeyRequest> = Vec::new();
     let exe = env::current_exe().ok();
     let modified = |exe: &Path| fs::metadata(exe).and_then(|m| m.modified()).ok();
     let mut started = exe.as_deref().and_then(modified);
@@ -260,9 +320,12 @@ fn watch(cfg: &Cfg) -> ! {
         let free = free(cfg);
         match &frozen {
             None if free < cfg.min_free => {
-                let pids = targets(&snapshot(), &cfg.agents, &cfg.also_freeze);
+                let procs = snapshot();
+                let pids = targets(&procs, &cfg.agents, &cfg.also_freeze);
                 let ok = pids.iter().filter(|&&pid| freeze::set_frozen(pid, true)).count();
                 eprintln!("fullstop: {} free, froze {ok} of {} processes", gb(free), pids.len());
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+                key_requests = background_requests(&procs, &pids, &cfg.background_key_agents, now);
                 frozen = Some(pids);
             }
             Some(pids) if free >= cfg.resume => {
@@ -271,8 +334,19 @@ fn watch(cfg: &Cfg) -> ! {
                 }
                 eprintln!("fullstop: {} free, resumed {} processes", gb(free), pids.len());
                 frozen = None;
+                key_requests.clear();
             }
             _ => {}
+        }
+        // One key for each agent in each freeze. A second key can reach the agent at a wrong moment.
+        let (due, later): (Vec<KeyRequest>, Vec<KeyRequest>) = key_requests.into_iter().partition(|r| r.due <= Instant::now());
+        key_requests = later;
+        for request in due {
+            let sent = std::process::Command::new(&request.tmux)
+                .args(["-S", &request.socket, "send-keys", "-t", &request.pane, BACKGROUND_KEY])
+                .status();
+            let result = if sent.is_ok_and(|status| status.success()) { "sent" } else { "could not send" };
+            eprintln!("fullstop: {result} the background key to the agent in tmux pane {}", request.pane);
         }
         // Never update or restart while processes are frozen or the disk is low:
         // the frozen PIDs are only in this process, and a download uses disk space.
@@ -820,7 +894,7 @@ mod tests {
     use super::*;
 
     fn proc(pid: u32, parent: u32, name: &str, cmd: &[&str]) -> Proc {
-        Proc { pid, parent: Some(parent), name: name.into(), cmd: cmd.iter().map(|s| s.to_string()).collect() }
+        Proc { pid, parent: Some(parent), name: name.into(), cmd: cmd.iter().map(|s| s.to_string()).collect(), ..Proc::default() }
     }
 
     #[test]
@@ -897,6 +971,33 @@ mod tests {
         fs::write(tree.join("new-file"), "x").unwrap();
         assert!(inspect_worktree(&tree).unwrap().dirty);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn requests_the_background_key_for_agents_in_tmux() {
+        let pane = |n: &str| Some(("/tmp/sock".to_string(), n.to_string(), 5));
+        let procs = [
+            Proc { pid: 5, name: "tmux".into(), exe: Some("/opt/bin/tmux".into()), ..Proc::default() },
+            Proc { tmux: pane("%0"), ..proc(10, 9, "claude", &[]) },
+            Proc { started: 100, ..proc(11, 10, "zsh", &[]) }, // an older background task
+            Proc { started: 190, ..proc(12, 10, "zsh", &[]) }, // the tool call that the agent waits for
+            Proc { tmux: pane("%1"), ..proc(20, 9, "claude", &[]) }, // no frozen command
+            proc(30, 9, "claude", &[]),                              // not in tmux
+            Proc { started: 150, ..proc(31, 30, "zsh", &[]) },
+            Proc { tmux: pane("%2"), ..proc(40, 9, "codex", &[]) }, // other harness: the key is not known
+            Proc { started: 150, ..proc(41, 40, "zsh", &[]) },
+        ];
+        let requests = background_requests(&procs, &[11, 12, 31, 41], &["claude".to_string()], 200);
+        assert_eq!(requests.len(), 1);
+        assert_eq!((requests[0].pane.as_str(), requests[0].socket.as_str()), ("%0", "/tmp/sock"));
+        assert_eq!(requests[0].tmux, PathBuf::from("/opt/bin/tmux"));
+        // The command started 10 seconds before, so the key waits 5 more seconds.
+        let wait = requests[0].due.duration_since(Instant::now()).as_secs_f64();
+        assert!((4.0..=5.0).contains(&wait), "{wait}");
+
+        let env: Vec<std::ffi::OsString> = ["A=1", "TMUX=/s/sock,675,0", "TMUX_PANE=%3"].iter().map(Into::into).collect();
+        assert_eq!(tmux_pane(&env), Some(("/s/sock".into(), "%3".into(), 675)));
+        assert_eq!(tmux_pane(&env[..2]), None);
     }
 
     #[test]

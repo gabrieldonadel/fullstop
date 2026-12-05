@@ -122,8 +122,9 @@ pub fn install(with_service: bool) -> Result<(), String> {
             continue;
         }
         let result = add_hook(&dir.join(h.hook_file), h.event, h.entry.clone()).and_then(|state| {
-            if h.name == CLAUDE_CODE {
-                add_hook(&dir.join(h.hook_file), AFTER_EVENT, h.entry)?;
+            let mut state = state;
+            if h.name == CLAUDE_CODE && add_hook(&dir.join(h.hook_file), AFTER_EVENT, h.entry)? == "hook registered" {
+                state = "hook registered";
             }
             if let Some(rules) = h.rules {
                 add_rule(&dir.join(rules), &path)?;
