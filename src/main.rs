@@ -23,8 +23,8 @@ const USAGE: &str = "usage: fullstop <install [--no-service] | uninstall | confi
   hook     Pre-tool hook for agent harnesses. Blocks commands while space is low.
 
 settings (an environment variable such as FULLSTOP_MIN_FREE_GB has priority):
-  block-gb       block new commands below this free space (default: min-free-gb + 7)
-  min-free-gb    freeze running commands below this free space (default 3)
+  block-gb       block new commands below this free space (default 10, or 15% of a small disk)
+  min-free-gb    freeze running commands below this free space (default 3, or 5% of a small disk)
   resume-gb      resume at this free space (default: min-free-gb + 2)
   interval-secs  poll interval of the daemon (default 5)
   path           a path on the disk to guard (default: home directory)
@@ -73,14 +73,19 @@ fn list(value: &str) -> Vec<String> {
 fn cfg() -> Cfg {
     let file = fs::read_to_string(config_file()).unwrap_or_default();
     let num = |key, default: f64| setting(&file, key).and_then(|v| v.parse().ok()).unwrap_or(default);
-    let min = num("min-free-gb", 3.0);
+    let path = setting(&file, "path").map(PathBuf::from).unwrap_or_else(home);
+    // The defaults are 3 and 10 GiB. On a small disk they are 5% and 15% of the
+    // disk size, so that a 40 GiB disk with 9 GiB free is not blocked at install.
+    let total = fs4::total_space(&path).map_or(f64::MAX, |bytes| bytes as f64 / GB as f64);
+    let min = num("min-free-gb", (total * 0.05).min(3.0));
+    let block_default = (min + 7.0).min((total * 0.15).max(min));
     let agents = setting(&file, "agents").unwrap_or_else(|| DEFAULT_AGENTS.into());
     Cfg {
-        block: (num("block-gb", min + 7.0).max(min) * GB as f64) as u64,
+        block: (num("block-gb", block_default).max(min) * GB as f64) as u64,
         min_free: (min * GB as f64) as u64,
         resume: (num("resume-gb", min + 2.0) * GB as f64) as u64,
         interval: Duration::from_secs_f64(num("interval-secs", 5.0).max(0.1)),
-        path: setting(&file, "path").map(PathBuf::from).unwrap_or_else(home),
+        path,
         agents: list(&agents),
         also_freeze: list(&setting(&file, "also-freeze").unwrap_or_else(|| DEFAULT_ALSO_FREEZE.into())),
         auto_update: setting(&file, "auto-update").as_deref() != Some("off"),
@@ -93,7 +98,7 @@ fn config(args: &[String]) -> Result<(), String> {
     match args {
         [] => {
             let c = cfg();
-            let gib = |bytes: u64| bytes as f64 / GB as f64;
+            let gib = |bytes: u64| (bytes as f64 / GB as f64 * 10.0).round() / 10.0;
             println!("min-free-gb    {}", gib(c.min_free));
             println!("block-gb       {}", gib(c.block));
             println!("resume-gb      {}", gib(c.resume));
@@ -137,7 +142,7 @@ fn free(cfg: &Cfg) -> u64 {
 }
 
 fn gb(bytes: u64) -> String {
-    format!("{:.1} GB", bytes as f64 / GB as f64)
+    format!("{:.1} GiB", bytes as f64 / GB as f64)
 }
 
 // ---------- process selection ----------
@@ -147,6 +152,7 @@ fn gb(bytes: u64) -> String {
 // ponytail: a fixed text match. Add texts with `fullstop config also-freeze`; a job
 // that launchd starts for an agent has no common name, so it needs its own text.
 const DEFAULT_ALSO_FREEZE: &str = "GradleDaemon,KotlinCompileDaemon";
+const SHELLS: [&str; 9] = ["sh", "bash", "zsh", "dash", "fish", "ksh", "pwsh", "powershell", "cmd"];
 const DEFAULT_AGENTS: &str = "claude,codex,gemini,cursor-agent,grok,opencode";
 /// Runtimes that start an agent as a script: `node /usr/local/bin/gemini`.
 const RUNTIMES: [&str; 3] = ["node", "bun", "deno"];
@@ -174,8 +180,8 @@ fn is_agent(p: &Proc, agents: &[String]) -> bool {
         || (RUNTIMES.contains(&name.as_str()) && p.cmd.get(1).is_some_and(|script| agents.contains(&stem(script))))
 }
 
-/// The processes to freeze: all descendants of agent processes, plus build
-/// daemons and their descendants. Agents and fullstop are not included, because
+/// The processes to freeze: the shell commands of agent processes with all their
+/// descendants, plus build daemons and their descendants. Agents and fullstop are not included, because
 /// the agent must stay alive to do the cleanup.
 fn targets(procs: &[Proc], agents: &[String], also_freeze: &[String]) -> Vec<u32> {
     let mut children: HashMap<u32, Vec<&Proc>> = HashMap::new();
@@ -196,10 +202,19 @@ fn targets(procs: &[Proc], agents: &[String], also_freeze: &[String]) -> Vec<u32
         if !seen.insert(p.pid) {
             continue;
         }
-        if !is_agent(p, agents) && stem(&p.name) != "fullstop" {
-            out.push(p.pid);
+        let next = children.get(&p.pid).into_iter().flatten().copied();
+        if is_agent(p, agents) {
+            // A tool call of an agent is a shell. The other direct children are
+            // MCP servers and helpers: the agent needs them to do the cleanup and
+            // to report, and a call to a frozen MCP server hangs.
+            // ponytail: a harness that starts commands with no shell is not frozen. Add its command names here.
+            stack.extend(next.filter(|child| SHELLS.contains(&stem(&child.name).as_str()) || is_agent(child, agents)));
+        } else {
+            if stem(&p.name) != "fullstop" {
+                out.push(p.pid);
+            }
+            stack.extend(next);
         }
-        stack.extend(children.get(&p.pid).into_iter().flatten());
     }
     out
 }
@@ -288,7 +303,7 @@ fn resume(cfg: &Cfg) {
     for &pid in &pids {
         freeze::set_frozen(pid, false);
     }
-    println!("fullstop: resumed {} processes", pids.len());
+    println!("fullstop: sent the resume signal to {} processes", pids.len());
 }
 
 // ---------- suggestions ----------
@@ -470,19 +485,34 @@ fn git_reports_clean(dir: &Path) -> bool {
     output_with_limit(&mut git, Duration::from_secs(10)).is_some_and(|out| out.is_empty())
 }
 
+/// The device of a file and the disk space that it uses.
+#[cfg(unix)]
+fn device_and_size(meta: &fs::Metadata) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    Some((meta.dev(), meta.blocks() * 512))
+}
+#[cfg(not(unix))]
+fn device_and_size(_: &fs::Metadata) -> Option<(u64, u64)> {
+    None
+}
+
 /// Deleted files that a process still holds open: (size, pid, process name).
 /// The disk space of such a file returns only when the process stops. A frozen
 /// writer is the usual case: the agent deletes its output file, but the space stays in use.
-fn deleted_open_files(agents: &[String]) -> Vec<(u64, u32, String)> {
+fn deleted_open_files(cfg: &Cfg) -> Vec<(u64, u32, String)> {
+    let agents = &cfg.agents;
+    // Only files on the guarded disk count. Memory files (memfd, /dev/shm) use no disk space.
+    let disk = fs::metadata(&cfg.path).ok().and_then(|meta| device_and_size(&meta)).map(|(device, _)| device);
     let mut by_pid: HashMap<u32, (u64, String)> = HashMap::new();
     if cfg!(target_os = "linux") {
         for process in fs::read_dir("/proc").into_iter().flatten().flatten() {
             let Ok(pid) = process.file_name().to_string_lossy().parse::<u32>() else { continue };
             for fd in fs::read_dir(process.path().join("fd")).into_iter().flatten().flatten() {
                 let deleted = fs::read_link(fd.path()).is_ok_and(|target| target.to_string_lossy().ends_with(" (deleted)"));
-                if let (true, Ok(meta)) = (deleted, fs::metadata(fd.path())) {
+                let Some((device, size)) = fs::metadata(fd.path()).ok().and_then(|meta| device_and_size(&meta)) else { continue };
+                if deleted && Some(device) == disk {
                     let name = fs::read_to_string(process.path().join("comm")).unwrap_or_default();
-                    by_pid.entry(pid).or_insert((0, name.trim().to_string())).0 += meta.len();
+                    by_pid.entry(pid).or_insert((0, name.trim().to_string())).0 += size;
                 }
             }
         }
@@ -493,7 +523,13 @@ fn deleted_open_files(agents: &[String]) -> Vec<(u64, u32, String)> {
         lsof.args(["-nP", "+L1"]);
         for line in output_with_limit(&mut lsof, Duration::from_secs(10)).unwrap_or_default().lines() {
             let columns: Vec<&str> = line.split_whitespace().collect();
-            if let (Some(pid), Some(size)) = (columns.get(1).and_then(|c| c.parse().ok()), columns.get(6).and_then(|c| c.parse::<u64>().ok())) {
+            // DEVICE is "major,minor". On macOS a device number is (major << 24) | minor.
+            let device = columns.get(5).and_then(|c| c.split_once(',')).and_then(|(major, minor)| {
+                Some((major.parse::<u64>().ok()? << 24) | minor.parse::<u64>().ok()?)
+            });
+            let pid = columns.get(1).and_then(|c| c.parse().ok());
+            let size = columns.get(6).and_then(|c| c.parse::<u64>().ok());
+            if let (Some(pid), Some(size), true) = (pid, size, device == disk || device.is_none()) {
                 by_pid.entry(pid).or_insert((0, columns[0].to_string())).0 += size;
             }
         }
@@ -618,7 +654,7 @@ fn suggestion_text(cfg: &Cfg) -> String {
         text += &format!("The scan stopped after {} seconds, so this list is not complete.\n", SCAN_LIMIT.as_secs());
     }
     // Item 4: space that a delete does not give back.
-    let held = deleted_open_files(&cfg.agents);
+    let held = deleted_open_files(cfg);
     if !held.is_empty() {
         text += "Deleted files that a process still holds open. The space returns only when the process stops.\n\
                  Stop a process in this list only if its work is not necessary:\n";
@@ -774,9 +810,12 @@ mod tests {
             proc(12, 11, "cargo", &[]),
             proc(13, 10, "fullstop", &["fullstop", "hook"]),
             proc(14, 11, "claude", &[]), // nested agent: skipped, children frozen
-            proc(15, 14, "npm", &[]),
+            proc(15, 14, "sh", &["sh", "-c", "npm install"]),
+            proc(16, 10, "node", &["node", "mcp-server.js"]), // MCP server: not frozen
+            proc(17, 16, "node", &["node", "worker.js"]),
             proc(20, 1, "node", &["node", "/opt/homebrew/bin/gemini"]),
-            proc(21, 20, "tsc", &[]),
+            proc(22, 20, "bash", &["bash", "-c", "tsc"]),
+            proc(21, 22, "tsc", &[]),
             proc(30, 1, "node", &["node", "server.js"]), // not an agent
             proc(31, 30, "esbuild", &[]),
             // A Gradle daemon is a child of launchd, not of the agent.
@@ -787,8 +826,8 @@ mod tests {
         ];
         let mut pids = targets(&procs, &agents, &["gradledaemon".to_string()]);
         pids.sort();
-        assert_eq!(pids, [11, 12, 15, 21, 40, 41]);
-        assert_eq!(targets(&procs, &agents, &[]).len(), 4);
+        assert_eq!(pids, [11, 12, 15, 21, 22, 40, 41]);
+        assert_eq!(targets(&procs, &agents, &[]).len(), 5);
     }
 
     #[test]

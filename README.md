@@ -9,6 +9,15 @@ Stops a headless agent machine before its disk is full.
 
 The agent usually gets the message at the first limit and cleans up, so the freeze is the last step.
 
+Sizes are in GiB (1 GiB = 1024 × 1024 × 1024 bytes). On a small disk, the default limits are 15% and 5% of the disk size.
+
+## What a frozen agent sees
+
+- Only shell commands of the agent are frozen. Its MCP servers continue to run, so the agent can report and do the cleanup.
+- The agent waits for a frozen command until the tool time limit of the harness. Claude Code 2.1.331 then moves the command to the background (default: after 120 seconds), and the agent continues. The command is not lost.
+- The next command of the agent is blocked with the low-disk message, and the rule in the instruction file tells it to run `fullstop status`.
+- When space is free again, the frozen command continues by itself.
+
 It never deletes files. The agent decides.
 
 ## Suggested deletions
@@ -90,8 +99,8 @@ A change applies immediately. No restart is necessary.
 
 | Setting | Default | Function |
 |---|---|---|
-| `block-gb` | `min-free-gb` + 7 | Block new commands below this free space. |
-| `min-free-gb` | `3` | Freeze running commands below this free space. |
+| `block-gb` | `10`, or 15% of a small disk | Block new commands below this free space. |
+| `min-free-gb` | `3`, or 5% of a small disk | Freeze running commands below this free space. |
 | `resume-gb` | `min-free-gb` + 2 | Resume at this free space. |
 | `interval-secs` | `5` | Poll interval of the daemon. |
 | `path` | home directory | A path on the disk to guard. |
@@ -211,9 +220,8 @@ If it reports LOW DISK, delete the suggested paths, then try the command again.
 
 ## Known limits
 
-- An agent that waits for a frozen command sees the message only after that command times out.
+- An agent that waits for a frozen command sees the message only after the tool time limit of its harness. This is tested with Claude Code only. A harness that starts commands with no shell is not frozen.
 - Processes that start after the freeze are not frozen. The hook blocks them.
 - Gradle and Kotlin daemons are frozen, although they run outside the agent process tree. Other writers outside that tree (for example the Docker daemon, or a launchd job) are not frozen. Add them with `fullstop config also-freeze`.
-- MCP servers are children of the agent, so they are frozen too.
 - If the hook fails or times out, each harness permits the command.
 - Windows Task Scheduler stops a task after 72 hours by default.

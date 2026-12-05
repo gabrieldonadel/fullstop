@@ -13,8 +13,10 @@ const RULE_END: &str = "delete the suggested paths, then try the command again.\
 /// The rule names the full path, because the binary is possibly not on the PATH of the agent.
 fn rule(exe: &str) -> String {
     format!(
-        "{RULE_START}\nIf a command hangs, times out, or is blocked by fullstop, run `{exe} status`.\n\
-         If it reports LOW DISK, {RULE_END}"
+        "{RULE_START}\nIf a command hangs, times out, is moved to the background, or is blocked by fullstop, \
+         run `{exe} status`.\n\
+         A command that fullstop froze is not lost. It continues when space is free, so do not start it again.\n\
+         If status reports LOW DISK, {RULE_END}"
     )
 }
 const OPENCODE_PLUGIN: &str = include_str!("../contrib/opencode-fullstop.js");
@@ -139,7 +141,17 @@ pub fn install(with_service: bool) -> Result<(), String> {
     if home.join(".codex").is_dir() {
         println!("\nCodex CLI: run /hooks one time in Codex and approve the fullstop hook.");
     }
-    println!("Restart agents that are running, so that they load the hook.");
+    println!("Agents that run load the hook in some seconds. If one does not, restart it.");
+    let cfg = crate::cfg();
+    let free = crate::free(&cfg);
+    if free < cfg.block {
+        println!(
+            "\nWARNING: this disk has {} free, and the block limit is {}. Agent commands are blocked now.\n\
+             Free some space, or lower the limit: `fullstop config block-gb <number>`.",
+            crate::gb(free),
+            crate::gb(cfg.block)
+        );
+    }
     println!("Change the limits: `fullstop config min-free-gb 5`.");
     Ok(())
 }
@@ -259,20 +271,27 @@ fn remove_hook(path: &Path, event: &str) -> Result<bool, String> {
 
 fn add_rule(path: &Path, exe: &str) -> Result<(), String> {
     let text = fs::read_to_string(path).unwrap_or_default();
-    if text.contains(RULE_START) {
+    let rule = rule(exe);
+    if text.contains(&rule) {
         return Ok(());
     }
+    let text = without_rule(&text).unwrap_or(text); // replace the rule of an older version
     let blank_line = if text.is_empty() { "" } else { "\n" };
-    write(path, &format!("{text}{blank_line}{}", rule(exe)))
+    write(path, &format!("{text}{blank_line}{rule}"))
+}
+
+/// The text with the fullstop rule removed. None when the text has no rule.
+fn without_rule(text: &str) -> Option<String> {
+    let start = text.find(RULE_START)?;
+    let end = text[start..].find(RULE_END)?;
+    let before = &text[..start];
+    let before = before.strip_suffix('\n').unwrap_or(before); // the blank line that install added
+    Some(format!("{before}{}", &text[start + end + RULE_END.len()..]))
 }
 
 fn remove_rule(path: &Path) -> Result<bool, String> {
     let text = fs::read_to_string(path).unwrap_or_default();
-    let Some(start) = text.find(RULE_START) else { return Ok(false) };
-    let Some(end) = text[start..].find(RULE_END) else { return Ok(false) };
-    let before = &text[..start];
-    let before = before.strip_suffix('\n').unwrap_or(before); // the blank line that install added
-    let rest = format!("{before}{}", &text[start + end + RULE_END.len()..]);
+    let Some(rest) = without_rule(&text) else { return Ok(false) };
     if rest.trim().is_empty() {
         return remove_file(path); // install created this file
     }
@@ -394,8 +413,12 @@ mod tests {
 
         let rules = dir.join("AGENTS.md");
         write(&rules, "# Mine\n").unwrap();
+        // A rule of an older version is replaced, not added a second time.
+        write(&rules, &format!("# Mine\n\n{RULE_START}\nOld text, {RULE_END}")).unwrap();
         add_rule(&rules, "/bin/fullstop").unwrap();
         add_rule(&rules, "/bin/fullstop").unwrap();
+        assert_eq!(fs::read_to_string(&rules).unwrap().matches(RULE_START).count(), 1);
+        assert!(!fs::read_to_string(&rules).unwrap().contains("Old text"));
         assert_eq!(fs::read_to_string(&rules).unwrap().matches("/bin/fullstop status").count(), 1);
         assert_eq!(remove_rule(&rules), Ok(true));
         assert_eq!(fs::read_to_string(&rules).unwrap(), "# Mine\n");
