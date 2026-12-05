@@ -355,6 +355,12 @@ fn dir_size(path: &Path) -> u64 {
     entries.flatten().map(|e| dir_size(&e.path())).sum()
 }
 
+/// Directories that the scans do not enter: large system trees and the folders
+/// that macOS protects with a privacy prompt.
+fn skip_in_scan(name: &str) -> bool {
+    NO_WORKTREES.contains(&name) || PRIVATE_DIRS.contains(&name)
+}
+
 fn find_build_dirs(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
     let Ok(entries) = fs::read_dir(dir) else { return };
     for entry in entries.flatten() {
@@ -362,13 +368,10 @@ fn find_build_dirs(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
             continue;
         }
         let name = entry.file_name().to_string_lossy().into_owned();
-        if PRIVATE_DIRS.contains(&name.as_str()) {
-            continue;
-        }
         let is_cargo_target = name != "target" || dir.join("Cargo.toml").exists();
         if WORKSPACE_DIRS.contains(&name.as_str()) && is_cargo_target {
             out.push(entry.path());
-        } else if depth > 0 && !name.starts_with('.') {
+        } else if depth > 0 && !name.starts_with('.') && !skip_in_scan(&name) {
             find_build_dirs(&entry.path(), depth - 1, out);
         }
     }
@@ -387,8 +390,7 @@ fn find_worktrees(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
     let Ok(entries) = fs::read_dir(dir) else { return };
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        let skip = NO_WORKTREES.contains(&name.as_str()) || PRIVATE_DIRS.contains(&name.as_str());
-        if skip || !entry.file_type().is_ok_and(|t| t.is_dir()) {
+        if skip_in_scan(&name) || !entry.file_type().is_ok_and(|t| t.is_dir()) {
             continue;
         }
         if worktree_main(&entry.path()).is_some() {
@@ -447,40 +449,50 @@ fn git_reports_clean(dir: &Path) -> bool {
     false
 }
 
-/// Finds the candidates and sends each one with its size. Each candidate gets
-/// its own thread, because the size scan is most of the time.
+/// Finds the candidates and sends each one with its size. The three sources
+/// (fixed caches, build output, worktrees) and each size scan run in their own
+/// threads, so one read that blocks does not hold back the other results.
 fn scan(results: std::sync::mpsc::Sender<Suggestion>) {
-    let home = home();
-    let item = |path: PathBuf, action: String, note: String, safe| (path, Suggestion { size: 0, action, note, safe });
-    let mut caches: Vec<PathBuf> = HOME_CACHES.iter().map(|c| home.join(c)).collect();
-    if let Ok(cwd) = env::current_dir() {
-        find_build_dirs(&cwd, SCAN_DEPTH, &mut caches);
-    }
-    let mut all: Vec<(PathBuf, Suggestion)> =
-        caches.into_iter().map(|p| item(p.clone(), format!("rm -rf {}", quote(&p)), "cache".into(), true)).collect();
-    for trash in TRASH.map(|t| home.join(t)) {
-        all.push(item(trash.clone(), format!("rm -rf {}/*", quote(&trash)), "trash".into(), true));
-    }
-    let mut worktrees = Vec::new();
-    find_worktrees(&home, WORKTREE_SCAN_DEPTH, &mut worktrees);
-    for dir in worktrees {
-        let Some(tree) = inspect_worktree(&dir) else { continue };
-        let safe = !tree.dirty && tree.idle_days >= OLD_WORKTREE_DAYS;
-        let action = if safe {
-            format!("git -C {} worktree remove {}", quote(&tree.main), quote(&dir))
-        } else {
-            quote(&dir)
-        };
-        let changes = if tree.dirty { "uncommitted changes, " } else { "" };
-        all.push(item(dir, action, format!("worktree, {changes}last use {} days ago", tree.idle_days), safe));
-    }
-    for (path, mut suggestion) in all {
+    type Results = std::sync::mpsc::Sender<Suggestion>;
+    fn measure(results: &Results, path: PathBuf, action: String, note: String, safe: bool) {
         let results = results.clone();
         std::thread::spawn(move || {
-            suggestion.size = dir_size(&path);
-            let _ = results.send(suggestion);
+            let _ = results.send(Suggestion { size: dir_size(&path), action, note, safe });
         });
     }
+    let home = home();
+    for cache in HOME_CACHES.iter().map(|c| home.join(c)) {
+        measure(&results, cache.clone(), format!("rm -rf {}", quote(&cache)), "cache".into(), true);
+    }
+    for trash in TRASH.map(|t| home.join(t)) {
+        measure(&results, trash.clone(), format!("rm -rf {}/*", quote(&trash)), "trash".into(), true);
+    }
+    let build_results = results.clone();
+    std::thread::spawn(move || {
+        let mut dirs = Vec::new();
+        if let Ok(cwd) = env::current_dir() {
+            find_build_dirs(&cwd, SCAN_DEPTH, &mut dirs);
+        }
+        for dir in dirs {
+            measure(&build_results, dir.clone(), format!("rm -rf {}", quote(&dir)), "build output".into(), true);
+        }
+    });
+    std::thread::spawn(move || {
+        let mut worktrees = Vec::new();
+        find_worktrees(&home, WORKTREE_SCAN_DEPTH, &mut worktrees);
+        for dir in worktrees {
+            let Some(tree) = inspect_worktree(&dir) else { continue };
+            let safe = !tree.dirty && tree.idle_days >= OLD_WORKTREE_DAYS;
+            let action = if safe {
+                format!("git -C {} worktree remove {}", quote(&tree.main), quote(&dir))
+            } else {
+                quote(&dir)
+            };
+            let changes = if tree.dirty { "uncommitted changes, " } else { "" };
+            let note = format!("worktree, {changes}last use {} days ago", tree.idle_days);
+            measure(&results, dir, action, note, safe);
+        }
+    });
 }
 
 /// The suggestions, largest first, and false when the scan did not finish in time.
