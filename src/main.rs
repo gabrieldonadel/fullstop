@@ -406,14 +406,36 @@ fn inspect_worktree(dir: &Path) -> Option<Worktree> {
         .filter_map(|file| fs::metadata(git_dir.join(file)).and_then(|m| m.modified()).ok())
         .max()?;
     let idle_days = last_use.elapsed().map_or(0, |idle| idle.as_secs() / 86_400);
-    let status = std::process::Command::new("git")
+    Some(Worktree { main, dirty: !git_reports_clean(dir), idle_days })
+}
+
+/// True only when `git status` reports no change in time. If git fails, hangs,
+/// or prints much output, the worktree counts as dirty, which is the safe result.
+fn git_reports_clean(dir: &Path) -> bool {
+    use std::process::{Command, Stdio};
+    let child = Command::new("git")
         .arg("-C")
         .arg(dir)
-        .args(["--no-optional-locks", "status", "--porcelain"])
-        .output();
-    // If git cannot tell, the worktree counts as dirty.
-    let dirty = !status.is_ok_and(|out| out.status.success() && out.stdout.is_empty());
-    Some(Worktree { main, dirty, idle_days })
+        // No file monitor daemon: a daemon that git starts can keep the output pipe open.
+        .args(["--no-optional-locks", "-c", "core.fsmonitor=false", "status", "--porcelain"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn();
+    let Ok(mut child) = child else { return false };
+    // ponytail: poll with a 10 second limit. Output larger than the pipe buffer
+    // blocks git until the limit, and such a worktree is dirty in each case.
+    for _ in 0..200 {
+        if let Ok(Some(status)) = child.try_wait() {
+            let mut out = String::new();
+            let read = child.stdout.take().map(|mut pipe| pipe.read_to_string(&mut out));
+            return status.success() && read.is_some_and(|r| r.is_ok()) && out.is_empty();
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    false
 }
 
 fn suggestions() -> Vec<Suggestion> {
@@ -653,8 +675,19 @@ mod tests {
         let (main, tree) = (dir.join("main"), dir.join("tree"));
         fs::create_dir_all(&main).unwrap();
         let git = |cwd: &Path, args: &[&str]| {
-            let out = std::process::Command::new("git").arg("-C").arg(cwd).args(args).output().unwrap();
-            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            use std::process::Stdio;
+            // No pipes and no background work: a git child that stays alive must not block the test.
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(cwd)
+                .args(["-c", "core.fsmonitor=false", "-c", "gc.auto=0", "-c", "commit.gpgsign=false"])
+                .args(args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
         };
         git(&main, &["init", "-q"]);
         git(&main, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "x"]);
