@@ -35,6 +35,52 @@ pub fn set_frozen(pid: u32, frozen: bool) -> bool {
     }
 }
 
+/// Ends one process. Returns true when the OS accepted the request.
+#[cfg(unix)]
+pub fn terminate(pid: u32) -> bool {
+    // SAFETY: kill() has no memory-safety preconditions.
+    unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) == 0 }
+}
+
+#[cfg(windows)]
+pub fn terminate(pid: u32) -> bool {
+    use core::ffi::c_void;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+        fn TerminateProcess(handle: *mut c_void, exit_code: u32) -> i32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+    const PROCESS_TERMINATE: u32 = 0x0001;
+    // SAFETY: the handle is checked for null and closed before return.
+    unsafe {
+        let handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
+        if handle.is_null() {
+            return false;
+        }
+        let ended = TerminateProcess(handle, 1) != 0;
+        CloseHandle(handle);
+        ended
+    }
+}
+
+/// Task Scheduler gives a console program a visible console window. The daemon
+/// leaves that console, so the window closes and nobody can end the daemon by accident.
+#[cfg(windows)]
+pub fn detach_console() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn FreeConsole() -> i32;
+    }
+    // SAFETY: FreeConsole has no preconditions.
+    unsafe {
+        FreeConsole();
+    }
+}
+
+#[cfg(not(windows))]
+pub fn detach_console() {}
+
 #[cfg(test)]
 mod tests {
     use super::set_frozen;

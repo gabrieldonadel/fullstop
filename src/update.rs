@@ -74,15 +74,30 @@ pub fn update(exe: &Path) -> Result<Option<String>, String> {
 
 /// Replaces the daemon process with the binary that is now at `exe`.
 /// Returns only when that fails.
-pub fn restart(exe: &Path) -> std::io::Error {
+pub fn restart(exe: &Path, service: bool) -> std::io::Error {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
+        let _ = service;
         Command::new(exe).arg("watch").exec() // same PID, so launchd and systemd see no exit
     }
-    #[cfg(not(unix))]
-    match Command::new(exe).arg("watch").spawn() {
-        Ok(_) => std::process::exit(0),
-        Err(e) => e,
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        // A daemon that Task Scheduler started must start again through Task
+        // Scheduler. A direct child is not part of the task: `schtasks /End` and
+        // `fullstop uninstall` do not reach it. The helper waits until this process
+        // is gone, because the task does not start a second instance.
+        let started = if service {
+            let script = "ping -n 3 127.0.0.1 >nul & schtasks /Run /TN fullstop";
+            Command::new("cmd").args(["/c", script]).creation_flags(CREATE_NO_WINDOW).spawn()
+        } else {
+            Command::new(exe).arg("watch").spawn()
+        };
+        match started {
+            Ok(_) => std::process::exit(0),
+            Err(e) => e,
+        }
     }
 }

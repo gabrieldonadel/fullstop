@@ -425,7 +425,24 @@ fn send_key(command: &KeyCommand) -> bool {
 
 // ---------- watch / resume ----------
 
-fn watch(cfg: &Cfg) -> ! {
+/// Ends the other `fullstop watch` processes of this user. Returns how many it ended.
+fn stop_other_daemons() -> usize {
+    let me = std::process::id();
+    let daemons = snapshot().into_iter().filter(|p| p.pid != me && stem(&p.name) == "fullstop" && p.cmd.iter().any(|a| a == "watch"));
+    daemons.filter(|p| freeze::terminate(p.pid)).count()
+}
+
+fn watch(cfg: &Cfg, service: bool) -> ! {
+    if service {
+        freeze::detach_console();
+    }
+    // A daemon that was ended left its frozen processes stopped: the list of them
+    // was only in its memory. If the disk is not low now, resume all of them.
+    if free(cfg) >= cfg.resume {
+        for pid in targets(&snapshot(), &cfg.agents, &cfg.also_freeze) {
+            freeze::set_frozen(pid, false);
+        }
+    }
     eprintln!(
         "fullstop: watching {} (freeze below {}, resume at {})",
         cfg.path.display(),
@@ -490,7 +507,7 @@ fn watch(cfg: &Cfg) -> ! {
             let now = modified(exe);
             if now.is_some() && now != started {
                 eprintln!("fullstop: the binary changed, restarting");
-                let error = update::restart(exe);
+                let error = update::restart(exe, service);
                 eprintln!("fullstop: restart failed: {error}");
                 started = now;
             }
@@ -578,6 +595,23 @@ struct Suggestion {
 fn quote(path: &Path) -> String {
     let path = path.display().to_string();
     if path.contains(' ') { format!("\"{path}\"") } else { path }
+}
+
+/// The command that deletes a path, or only its content, in the shell of this system.
+fn delete_command(path: &Path, content_only: bool) -> String {
+    let star = if content_only { "*" } else { "" };
+    if !cfg!(windows) {
+        let slash = if content_only { "/" } else { "" };
+        return format!("rm -rf {}{slash}{star}", quote(path));
+    }
+    let path = path.display().to_string();
+    if env::var_os("MSYSTEM").is_some() {
+        // Git Bash: `rm` exists, and a backslash is an escape character there.
+        let slash = if content_only { "/" } else { "" };
+        return format!("rm -rf \"{}{slash}{star}\"", path.replace('\\', "/"));
+    }
+    let slash = if content_only { "\\" } else { "" };
+    format!("Remove-Item -Recurse -Force \"{}{slash}{star}\"", path.replace('/', "\\"))
 }
 
 fn dir_size(path: &Path) -> u64 {
@@ -760,10 +794,12 @@ fn scan(results: std::sync::mpsc::Sender<Suggestion>) {
     }
     let home = home();
     for cache in HOME_CACHES.iter().map(|c| home.join(c)) {
-        measure(&results, cache.clone(), format!("rm -rf {}", quote(&cache)), "cache".into(), true);
+        // The temporary folder itself must stay. Only its content goes.
+        let content_only = cache.ends_with("Temp");
+        measure(&results, cache.clone(), delete_command(&cache, content_only), "cache".into(), true);
     }
     for trash in TRASH.map(|t| home.join(t)) {
-        measure(&results, trash.clone(), format!("rm -rf {}/*", quote(&trash)), "trash".into(), true);
+        measure(&results, trash.clone(), delete_command(&trash, true), "trash".into(), true);
     }
     // Items that the user can get again, but that are possibly in use. Each
     // child directory is one candidate, so that the agent can keep the one it needs.
@@ -773,7 +809,7 @@ fn scan(results: std::sync::mpsc::Sender<Suggestion>) {
             let name = child.file_name().unwrap_or_default().to_string_lossy();
             let action = match command {
                 Some(command) => format!("{command} {name}"),
-                None => format!("rm -rf {}", quote(&child)),
+                None => delete_command(&child, false),
             };
             measure(&results, child.clone(), action, note.to_string(), false);
         }
@@ -785,7 +821,7 @@ fn scan(results: std::sync::mpsc::Sender<Suggestion>) {
             find_build_dirs(&cwd, SCAN_DEPTH, &mut dirs);
         }
         for dir in dirs {
-            measure(&build_results, dir.clone(), format!("rm -rf {}", quote(&dir)), "build output".into(), true);
+            measure(&build_results, dir.clone(), delete_command(&dir, false), "build output".into(), true);
         }
     });
     std::thread::spawn(move || {
@@ -892,8 +928,10 @@ const CLEANUP: &[&str] = &[
     // Commands that only read, so that the agent can look for large files.
     "ls", "dir", "du", "df", "echo", "cat", "sort", "head", "tail", "grep", "wc", "ps", "lsof",
     "xcrun simctl list", "tart list",
+    "get-childitem", "gci", "get-item", "get-content", "type", "findstr", "measure-object", "sort-object",
+    "select-object", "where-object", "get-psdrive", "get-volume", "get-process",
     // Commands that stop a process or remove a device or virtual machine.
-    "kill", "pkill", "xcrun simctl delete", "tart delete",
+    "kill", "pkill", "taskkill", "stop-process", "xcrun simctl delete", "tart delete",
 ];
 
 fn is_cleanup(command: &str) -> bool {
@@ -990,7 +1028,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let cfg = cfg();
     match args.first().map(String::as_str) {
-        Some("watch") => watch(&cfg),
+        Some("watch") => watch(&cfg, args.contains(&"--service".to_string())),
         Some("status") => println!("{}", status_text(&cfg, free(&cfg), args.contains(&"--list".to_string()))),
         Some("resume") => resume(&cfg),
         Some("hook") => return hook(&cfg),
@@ -1066,7 +1104,7 @@ mod tests {
     fn permits_only_plain_cleanup_commands() {
         for ok in ["rm -rf node_modules", "/bin/rm -rf x", "cargo clean", "docker system prune -af", "fullstop status", "du -sh . | sort -h | tail -5", "echo hi", "kill 1234", "xcrun simctl delete ABCD", "tart delete vm1",
             "/bin/fullstop status 2>&1", "wc -l ticks 2>/dev/null", "fullstop status; wc -l ticks", "rm -rf a && rm -rf b",
-            "ls a || ls b", "rm -rf x >/dev/null 2>&1", "git -C /repo worktree remove /repo-wt"] {
+            "ls a || ls b", "rm -rf x >/dev/null 2>&1", "Get-ChildItem C:\\", "Remove-Item -Recurse -Force C:\\x | Out-Null".split(" |").next().unwrap(), "git -C /repo worktree remove /repo-wt"] {
             assert!(is_cleanup(ok), "{ok}");
         }
         for bad in ["npm install", "rm -rf x && npm install", "cargo build", "docker run x", "echo $(rm x)", "xcrun simctl boot ABCD", "tart run vm1", "du -sh . | xargs rm", "echo x > big", "rm x || npm i", "fullstop status; npm i", "rm x 2>&1 > big", "ls & npm i", "git -C /repo push", "git -c alias.x=!y worktree remove z"] {

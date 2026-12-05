@@ -227,4 +227,4 @@ If it reports LOW DISK, delete the suggested paths, then try the command again.
 - Processes that start after the freeze are not frozen. The hook blocks them.
 - Gradle and Kotlin daemons are frozen, although they run outside the agent process tree. Other writers outside that tree (for example the Docker daemon, or a launchd job) are not frozen. Add them with `fullstop config also-freeze`.
 - If the hook fails or times out, each harness permits the command.
-- Windows Task Scheduler stops a task after 72 hours by default.
+- On Windows, a user folder name with a space puts a space in the hook path. The hook then works in Git Bash, but not in a PowerShell hook host.

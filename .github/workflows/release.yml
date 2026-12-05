@@ -66,8 +66,18 @@ jobs:
           & $exe status
           Start-Sleep 3
           Get-Process fullstop
+          # The task must have no 72 hour limit and must run on battery power.
+          $task = schtasks /Query /TN fullstop /XML | Out-String
+          if ($task -notmatch 'PT0S') { throw "the task has an execution time limit" }
+          if ($task -notmatch '<DisallowStartIfOnBatteries>false') { throw "the task does not start on battery power" }
+          if ($task -notmatch 'watch --service') { throw "the task does not run the daemon in service mode" }
           Get-Content "$HOME\.claude\settings.json"
           & $exe uninstall
+          Start-Sleep 2
+          if (Get-Process fullstop -ErrorAction SilentlyContinue) { throw "a fullstop process still runs after uninstall" }
+          schtasks /Query /TN fullstop 2>$null
+          if ($LASTEXITCODE -eq 0) { throw "the task still exists after uninstall" }
+          $global:LASTEXITCODE = 0
       # Builds a binary with an old version, then lets it update itself to this release.
       - shell: bash
         run: |

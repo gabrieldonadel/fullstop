@@ -170,6 +170,12 @@ pub fn install(with_service: bool) -> Result<(), String> {
 pub fn uninstall() {
     let home = crate::home();
     report("daemon", uninstall_service(&home).map(|()| "stopped and removed".into()));
+    // A daemon that does not belong to the service (started by hand, or left by an
+    // older version after its restart on Windows) must stop too.
+    let stopped = crate::stop_other_daemons();
+    if stopped > 0 {
+        println!("  daemon: stopped {stopped} more daemon processes");
+    }
     for h in harnesses("") {
         let dir = home.join(h.dir);
         let file = dir.join(h.hook_file);
@@ -236,7 +242,8 @@ fn backup(path: &Path) -> String {
 }
 
 fn parse(path: &Path, text: &str) -> Result<Value, String> {
-    serde_json::from_str(text).map_err(|e| format!("cannot parse {}: {e}. File not changed", path.display()))
+    // PowerShell 5.1 writes a byte order mark at the start of a UTF-8 file.
+    serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| format!("cannot parse {}: {e}. File not changed", path.display()))
 }
 
 /// Adds the hook entry to a JSON settings file and keeps all other settings.
@@ -356,10 +363,41 @@ fn install_service(exe: &Path, home: &Path) -> Result<(), String> {
         let _ = run("launchctl", &["unload", &plist]); // not loaded on the first install
         run("launchctl", &["load", "-w", &plist]).map_err(manual)
     } else if cfg!(windows) {
-        // ponytail: schtasks stops a task after 72 hours by default. Register the
-        // task from XML with ExecutionTimeLimit PT0S if machines stay up longer.
-        let action = format!("\"{exe}\" watch");
-        run("schtasks", &["/Create", "/F", "/TN", "fullstop", "/SC", "ONLOGON", "/TR", &action])
+        // The task comes from XML, because the plain `schtasks /Create` options give
+        // a task that stops after 72 hours and that does not run on battery power.
+        let xml = |text: &str| text.replace('&', "&amp;").replace('<', "&lt;");
+        let user = format!("{}\\{}", env::var("USERDOMAIN").unwrap_or_default(), env::var("USERNAME").unwrap_or_default());
+        let task = format!(
+            r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo><Description>fullstop disk guard</Description></RegistrationInfo>
+  <Triggers><LogonTrigger><Enabled>true</Enabled><UserId>{user}</UserId></LogonTrigger></Triggers>
+  <Principals><Principal id="Author"><UserId>{user}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <RestartOnFailure><Interval>PT1M</Interval><Count>999</Count></RestartOnFailure>
+    <Enabled>true</Enabled>
+  </Settings>
+  <Actions Context="Author"><Exec><Command>{command}</Command><Arguments>watch --service</Arguments></Exec></Actions>
+</Task>
+"#,
+            user = xml(&user),
+            command = xml(&exe)
+        );
+        // schtasks reads the file as UTF-16 with a byte order mark.
+        let file = env::temp_dir().join("fullstop-task.xml");
+        let bytes: Vec<u8> = std::iter::once(0xfeff).chain(task.encode_utf16()).flat_map(u16::to_le_bytes).collect();
+        fs::write(&file, bytes).map_err(|e| format!("cannot write {}: {e}", file.display()))?;
+        let created = run("schtasks", &["/Create", "/F", "/TN", "fullstop", "/XML", &file.display().to_string()]);
+        let _ = fs::remove_file(&file);
+        // If this Windows version refuses the XML, a plain task is better than no task.
+        let action = format!("\"{exe}\" watch --service");
+        created
+            .or_else(|_| run("schtasks", &["/Create", "/F", "/TN", "fullstop", "/SC", "ONLOGON", "/TR", &action]))
             .and_then(|()| run("schtasks", &["/Run", "/TN", "fullstop"]))
             .map_err(manual)
     } else {
