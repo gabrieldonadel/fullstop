@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use std::{env, fs};
 use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
@@ -438,6 +438,29 @@ fn stop_other_daemons() -> usize {
     daemons.filter(|p| freeze::terminate(p.pid)).count()
 }
 
+/// The UTC time now, as `2026-12-05 13:50:34Z`, for the daemon log.
+fn timestamp() -> String {
+    let secs = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let (y, m, d) = civil(secs / 86400);
+    format!("{y}-{m:02}-{d:02} {:02}:{:02}:{:02}Z", secs / 3600 % 24, secs / 60 % 60, secs % 60)
+}
+
+/// Days since 1970-01-01 to (year, month, day). The algorithm is from Howard Hinnant.
+fn civil(days: u64) -> (u64, u64, u64) {
+    let z = days + 719_468;
+    let (era, doe) = (z / 146_097, z % 146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let (d, m) = (doy - (153 * mp + 2) / 5 + 1, if mp < 10 { mp + 3 } else { mp - 9 });
+    (yoe + era * 400 + u64::from(m <= 2), m, d)
+}
+
+/// A daemon log line with the time in front.
+macro_rules! log {
+    ($($arg:tt)*) => { eprintln!("{} {}", timestamp(), format!($($arg)*)) };
+}
+
 fn watch(cfg: &Cfg, service: bool) -> ! {
     if service {
         // The log file is next to the binary: %LOCALAPPDATA%\fullstop\fullstop.log.
@@ -452,10 +475,10 @@ fn watch(cfg: &Cfg, service: bool) -> ! {
             freeze::set_frozen(pid, false);
         }
         if !pids.is_empty() {
-            eprintln!("fullstop: the disk is not low, sent the resume signal to {} processes at start", pids.len());
+            log!("fullstop: the disk is not low, sent the resume signal to {} processes at start", pids.len());
         }
     }
-    eprintln!(
+    log!(
         "fullstop: watching {} (freeze below {}, resume at {})",
         cfg.path.display(),
         gb(cfg.min_free),
@@ -474,7 +497,7 @@ fn watch(cfg: &Cfg, service: bool) -> ! {
         let cfg = &crate::cfg(); // read again, so that `fullstop config` applies with no restart
         let added = install::sync_tuft_sessions();
         if added > 0 {
-            eprintln!("fullstop: registered the hook in {added} Tuft sessions");
+            log!("fullstop: registered the hook in {added} Tuft sessions");
         }
         let free = free(cfg);
         match &frozen {
@@ -482,7 +505,7 @@ fn watch(cfg: &Cfg, service: bool) -> ! {
                 let procs = snapshot();
                 let pids = targets(&procs, &cfg.agents, &cfg.also_freeze);
                 let ok = pids.iter().filter(|&&pid| freeze::set_frozen(pid, true)).count();
-                eprintln!("fullstop: {} free, froze {ok} of {} processes", gb(free), pids.len());
+                log!("fullstop: {} free, froze {ok} of {} processes", gb(free), pids.len());
                 let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
                 key_requests = background_requests(&procs, &pids, &cfg.background_key_agents, now);
                 frozen = Some(pids);
@@ -491,7 +514,7 @@ fn watch(cfg: &Cfg, service: bool) -> ! {
                 for &pid in pids {
                     freeze::set_frozen(pid, false);
                 }
-                eprintln!("fullstop: {} free, resumed {} processes", gb(free), pids.len());
+                log!("fullstop: {} free, resumed {} processes", gb(free), pids.len());
                 frozen = None;
                 key_requests.clear();
             }
@@ -502,7 +525,7 @@ fn watch(cfg: &Cfg, service: bool) -> ! {
         key_requests = later;
         for request in due {
             let result = if send_key(&request.command) { "sent" } else { "could not send" };
-            eprintln!("fullstop: {result} the background key to the agent in {}", request.label);
+            log!("fullstop: {result} the background key to the agent in {}", request.label);
         }
         // Never update or restart while processes are frozen or the disk is low:
         // the frozen PIDs are only in this process, and a download uses disk space.
@@ -510,17 +533,17 @@ fn watch(cfg: &Cfg, service: bool) -> ! {
             if cfg.auto_update && Instant::now() >= next_update_check {
                 next_update_check = Instant::now() + Duration::from_secs(24 * 60 * 60);
                 match update::update(exe) {
-                    Ok(Some(tag)) => eprintln!("fullstop: updated to {tag}"),
+                    Ok(Some(tag)) => log!("fullstop: updated to {tag}"),
                     Ok(None) => {}
-                    Err(error) => eprintln!("fullstop: update failed: {error}"),
+                    Err(error) => log!("fullstop: update failed: {error}"),
                 }
             }
             // The binary changed (auto-update, `fullstop update`, or the installer).
             let now = modified(exe);
             if now.is_some() && now != started {
-                eprintln!("fullstop: the binary changed, restarting");
+                log!("fullstop: the binary changed, restarting");
                 let error = update::restart(exe, service);
-                eprintln!("fullstop: restart failed: {error}");
+                log!("fullstop: restart failed: {error}");
                 started = now;
             }
         }
@@ -1010,7 +1033,7 @@ fn hook(cfg: &Cfg) -> ExitCode {
                      Run `{exe} status` and delete files until {} is free.",
                     gb(free),
                     cfg.path.display(),
-                    gb(cfg.block)
+                    gb(cfg.block.max(cfg.resume))
                 );
                 ExitCode::from(2)
             }
@@ -1188,6 +1211,13 @@ mod tests {
         // The command started 10 seconds before, so the key waits 5 more seconds.
         let wait = requests[0].due.duration_since(Instant::now()).as_secs_f64();
         assert!((4.0..=5.0).contains(&wait), "{wait}");
+    }
+
+    #[test]
+    fn converts_days_to_a_date() {
+        assert_eq!(civil(0), (1970, 1, 1));
+        assert_eq!(civil(11_016), (2000, 2, 29));
+        assert_eq!(civil(20_792), (2026, 12, 5));
     }
 
     #[test]

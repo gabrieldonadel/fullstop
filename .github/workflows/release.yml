@@ -32,7 +32,8 @@ jobs:
           if [ -f "$src.exe" ]; then src="$src.exe"; fi
           cp "$src" "${{ matrix.asset }}"
           gh release create "$GITHUB_REF_NAME" --generate-notes || true  # another job made it
-          gh release upload "$GITHUB_REF_NAME" "${{ matrix.asset }}" --clobber
+          (sha256sum "${{ matrix.asset }}" || shasum -a 256 "${{ matrix.asset }}") > "${{ matrix.asset }}.sha256"
+          gh release upload "$GITHUB_REF_NAME" "${{ matrix.asset }}" "${{ matrix.asset }}.sha256" --clobber
 
   # Runs the real install script on each operating system, then uninstalls.
   verify:

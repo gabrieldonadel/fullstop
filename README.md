@@ -25,7 +25,7 @@ Sizes are in GiB (1 GiB = 1024 × 1024 × 1024 bytes). On a small disk, the defa
 - Only shell commands of the agent are frozen. Its MCP servers continue to run, so the agent can report and do the cleanup.
 - An agent that runs Claude Code in tmux, GNU screen, Zellij (0.44 or later), WezTerm or kitty does not wait. `fullstop` sends the Ctrl+B key to the pane of the agent, and Claude Code moves the frozen command to the background immediately. kitty needs remote control with a socket (`allow_remote_control` and `listen_on`). The `background-key-agents` setting controls this (`none` turns it off).
 - Other agents wait for a frozen command until the tool time limit of the harness. Claude Code 2.1.331 then moves the command to the background (default: after 120 seconds), and the agent continues. The command is not lost.
-- At that moment, a second hook tells the agent that its command is paused and not lost, and that it must run `fullstop status`. This hook is registered for Claude Code and Tuft.
+- At that moment, a second hook tells the agent that its command is paused and not lost, and that it must run `fullstop status`. This hook is registered for Claude Code.
 - The next command of the agent is blocked with the low-disk message, and the rule in the instruction file tells it to run `fullstop status`.
 - When space is free again, the frozen command continues by itself.
 
@@ -81,7 +81,6 @@ The installer downloads one binary to `~/.local/bin` (Windows: `%LOCALAPPDATA%\f
 - It registers the hook in each agent harness that it finds: Claude Code, Codex CLI, Gemini CLI, Grok Build, Cursor, OpenCode.
 - It adds the fullstop rule to the instruction file of each harness.
 - It keeps your other settings and writes a `.fullstop-bak` copy of each settings file that it changes.
-- On a machine with Tuft, it also adds the hook to each Tuft session. Tuft sessions do not read `~/.claude/settings.json`. The daemon adds the hook to new sessions in some seconds, and a session that runs loads it with no restart.
 
 Use `fullstop install --no-service` on a machine with no service manager, then start `fullstop watch` yourself.
 
@@ -233,8 +232,12 @@ If it reports LOW DISK, delete the suggested paths, then try the command again.
 
 ## Known limits
 
-- An agent that waits for a frozen command sees the message only after the tool time limit of its harness. This is tested with Claude Code only. A harness that starts commands with no shell is not frozen.
+- An agent that waits for a frozen command sees the message only after the tool time limit of its harness (120 seconds by default in Claude Code). This applies to each agent that does not run in one of the supported terminal programs: `claude -p`, SDK hosts such as T3 Code, and plain terminal windows. The command is paused during that time and is not lost. This is tested with Claude Code only. A harness that starts commands with no shell is not frozen.
 - Processes that start after the freeze are not frozen. The hook blocks them.
 - Gradle and Kotlin daemons are frozen, although they run outside the agent process tree. Other writers outside that tree (for example the Docker daemon, or a launchd job) are not frozen. Add them with `fullstop config also-freeze`.
 - If the hook fails or times out, each harness permits the command.
 - On Windows, a user folder name with a space puts a space in the hook path. The hook then works in Git Bash, but not in a PowerShell hook host.
+
+## License
+
+Apache License 2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE). You can use, change and distribute `fullstop` at no cost. A copy or a changed version must keep the license, the copyright notice and the `NOTICE` file, and must say which files it changed.

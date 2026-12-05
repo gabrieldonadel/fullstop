@@ -5,6 +5,7 @@ edition = "2024"
 description = "Full? Stop. Stops a headless agent machine before its disk is full."
 homepage = "https://fullstop-website.expo.app"
 repository = "https://github.com/gabrieldonadel/fullstop"
+license = "Apache-2.0"
 
 [dependencies]
 fs4 = "1.1.1"
