@@ -21,6 +21,11 @@ fn rule(exe: &str) -> String {
 }
 const OPENCODE_PLUGIN: &str = include_str!("../contrib/opencode-fullstop.js");
 const OPENCODE_DIR: &str = ".config/opencode";
+const CLAUDE_CODE: &str = "Claude Code";
+/// Claude Code runs this hook when a tool call returns. fullstop uses it to tell
+/// the agent that a command is paused, at the moment the harness stops its wait.
+// ponytail: Claude Code and Tuft only. Add the event of other harnesses when their behavior is tested.
+const AFTER_EVENT: &str = "PostToolUse";
 const GROK_HOOK_FILE: &str = "hooks/fullstop.json"; // fullstop owns this file
 
 struct Harness {
@@ -40,7 +45,7 @@ fn harnesses(hook: &str) -> [Harness; 5] {
     };
     let harness = |name, dir, hook_file, event, entry, rules| Harness { name, dir, hook_file, event, entry, rules };
     [
-        harness("Claude Code", ".claude", "settings.json", "PreToolUse", nested("*", json!({})), Some("CLAUDE.md")),
+        harness(CLAUDE_CODE, ".claude", "settings.json", "PreToolUse", nested("*", json!({})), Some("CLAUDE.md")),
         harness("Codex CLI", ".codex", "hooks.json", "PreToolUse", nested("*", json!({})), Some("AGENTS.md")),
         harness(
             "Gemini CLI",
@@ -80,10 +85,12 @@ pub fn sync_tuft_sessions() -> usize {
     for session in entries.flatten() {
         let config = session.path().join("claude-config");
         let file = config.join("settings.json");
-        if !config.is_dir() || fs::read_to_string(&file).is_ok_and(|text| text.contains("fullstop")) {
+        // Two entries: before and after a tool call.
+        if !config.is_dir() || fs::read_to_string(&file).is_ok_and(|text| text.matches("fullstop").count() >= 2) {
             continue;
         }
-        if add_hook(&file, "PreToolUse", entry.clone()).is_ok() {
+        let before = add_hook(&file, "PreToolUse", entry.clone());
+        if before.and(add_hook(&file, AFTER_EVENT, entry.clone())).is_ok() {
             added += 1;
             // The other files in that directory are private to the user.
             #[cfg(unix)]
@@ -114,7 +121,10 @@ pub fn install(with_service: bool) -> Result<(), String> {
             println!("  {}: not found, skipped", h.name);
             continue;
         }
-        let result = add_hook(&dir.join(h.hook_file), h.event, h.entry).and_then(|state| {
+        let result = add_hook(&dir.join(h.hook_file), h.event, h.entry.clone()).and_then(|state| {
+            if h.name == CLAUDE_CODE {
+                add_hook(&dir.join(h.hook_file), AFTER_EVENT, h.entry)?;
+            }
             if let Some(rules) = h.rules {
                 add_rule(&dir.join(rules), &path)?;
             }
@@ -162,7 +172,12 @@ pub fn uninstall() {
     for h in harnesses("") {
         let dir = home.join(h.dir);
         let file = dir.join(h.hook_file);
-        let hook = if h.hook_file == GROK_HOOK_FILE { remove_file(&file) } else { remove_hook(&file, h.event) };
+        let hook = if h.hook_file == GROK_HOOK_FILE {
+            remove_file(&file)
+        } else {
+            let after = if h.name == CLAUDE_CODE { remove_hook(&file, AFTER_EVENT) } else { Ok(false) };
+            after.and_then(|after| remove_hook(&file, h.event).map(|before| before || after))
+        };
         let result = hook.and_then(|removed| {
             let rule = h.rules.map_or(Ok(false), |rules| remove_rule(&dir.join(rules)))?;
             Ok(if removed || rule { "removed" } else { "nothing to remove" }.to_string())
@@ -178,7 +193,11 @@ pub fn uninstall() {
     if let Ok(sessions) = fs::read_dir(tuft_sessions()) {
         let removed = sessions
             .flatten()
-            .filter(|s| remove_hook(&s.path().join("claude-config/settings.json"), "PreToolUse") == Ok(true))
+            .filter(|s| {
+                let file = s.path().join("claude-config/settings.json");
+                let after = remove_hook(&file, AFTER_EVENT) == Ok(true);
+                remove_hook(&file, "PreToolUse") == Ok(true) || after
+            })
             .count();
         println!("  Tuft: removed from {removed} sessions");
     }
@@ -236,8 +255,8 @@ fn add_hook(path: &Path, event: &str, entry: Value) -> Result<&'static str, Stri
         return Ok("hook already registered");
     }
     list.push(entry);
-    if path.exists() {
-        let backup = backup(path);
+    if path.exists() && !Path::new(&backup(path)).exists() {
+        let backup = backup(path); // one backup: the file as it was before the first change
         fs::copy(path, &backup).map_err(|e| format!("cannot write the backup {backup}: {e}. File not changed"))?;
     }
     write(path, &(serde_json::to_string_pretty(&root).unwrap() + "\n"))?;

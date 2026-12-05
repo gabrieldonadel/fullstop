@@ -733,6 +733,29 @@ fn hook(cfg: &Cfg) -> ExitCode {
     let mut input = String::new();
     let _ = std::io::stdin().read_to_string(&mut input);
     let json: serde_json::Value = serde_json::from_str(&input).unwrap_or_default();
+    let exe = env::current_exe().map_or("fullstop".into(), |exe| exe.display().to_string());
+    if json.get("hook_event_name").and_then(|event| event.as_str()) == Some("PostToolUse") {
+        // The hook runs after a tool call returns. A command that is not a cleanup
+        // command cannot start while the disk is low, so it started before. If the
+        // daemon froze it, the harness gave up the wait (Claude Code moves the
+        // command to the background), and its message does not say why.
+        return match find_command(&json) {
+            Some(command) if free < cfg.min_free && !is_cleanup(command) => {
+                eprintln!(
+                    "fullstop: LOW DISK. {} free on {}.\n\
+                     fullstop paused the commands that were running, because the disk is almost full.\n\
+                     If this command did not finish, it is paused. It did not fail and it is not lost.\n\
+                     It continues by itself when space is free, so do not start it again.\n\
+                     Run `{exe} status` and delete files until {} is free.",
+                    gb(free),
+                    cfg.path.display(),
+                    gb(cfg.block)
+                );
+                ExitCode::from(2)
+            }
+            _ => ExitCode::SUCCESS,
+        };
+    }
     // ponytail: only shell commands are blocked. File edits are small and pass.
     match find_command(&json) {
         Some(command) if !is_cleanup(command) => {
@@ -740,7 +763,6 @@ fn hook(cfg: &Cfg) -> ExitCode {
             // Claude Code, Codex, Gemini CLI, Cursor and Grok Build.
             // The message has no suggestion list: the scan of the caches takes many
             // seconds, and some harnesses stop a hook after 5 seconds.
-            let exe = env::current_exe().map_or("fullstop".into(), |exe| exe.display().to_string());
             eprintln!(
                 "{}\nThis command is blocked. Only commands that delete or list files are permitted.\n\
                  Run `{exe} status` to get the suggested deletions.\n\

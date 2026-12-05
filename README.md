@@ -15,6 +15,7 @@ Sizes are in GiB (1 GiB = 1024 × 1024 × 1024 bytes). On a small disk, the defa
 
 - Only shell commands of the agent are frozen. Its MCP servers continue to run, so the agent can report and do the cleanup.
 - The agent waits for a frozen command until the tool time limit of the harness. Claude Code 2.1.331 then moves the command to the background (default: after 120 seconds), and the agent continues. The command is not lost.
+- At that moment, a second hook tells the agent that its command is paused and not lost, and that it must run `fullstop status`. This hook is registered for Claude Code and Tuft.
 - The next command of the agent is blocked with the low-disk message, and the rule in the instruction file tells it to run `fullstop status`.
 - When space is free again, the frozen command continues by itself.
 
