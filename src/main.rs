@@ -770,12 +770,21 @@ const CLEANUP: &[&str] = &[
 ];
 
 fn is_cleanup(command: &str) -> bool {
-    // No chaining: `rm x && npm install` must not pass. A pipe is permitted
-    // when each part of it is permitted: `du -sh * | sort -h`.
-    if ["&&", "||", ";", ">", "`", "$(", "\n"].iter().any(|op| command.contains(op)) {
+    // A command passes only when each part of it is permitted. So `rm x && npm install`
+    // does not pass, but `rm -rf a; rm -rf b` and `du -sh * | sort -h` do.
+    // Command substitution can hide a command, so it never passes.
+    if ["`", "$("].iter().any(|op| command.contains(op)) {
         return false;
     }
-    command.split('|').all(|part| {
+    // Output to /dev/null or to another stream writes no file. Other redirects do.
+    let command = ["2>/dev/null", "2> /dev/null", ">/dev/null", "> /dev/null", "2>&1", "1>&2", "< /dev/null", "</dev/null"]
+        .iter()
+        .fold(command.to_string(), |text, redirect| text.replace(redirect, " "));
+    if command.contains('>') {
+        return false;
+    }
+    let parts = command.split(['|', ';', '\n', '&']).map(str::trim); // also `&&`, `||` and a background `&`
+    parts.filter(|part| !part.is_empty()).all(|part| {
         let mut words: Vec<&str> = part.split_whitespace().collect();
         if words.len() > 2 && stem(words[0]) == "git" && words[1] == "-C" {
             words.drain(1..3); // `git -C <repo> worktree remove <path>`
@@ -928,10 +937,12 @@ mod tests {
 
     #[test]
     fn permits_only_plain_cleanup_commands() {
-        for ok in ["rm -rf node_modules", "/bin/rm -rf x", "cargo clean", "docker system prune -af", "fullstop status", "du -sh . | sort -h | tail -5", "echo hi", "kill 1234", "xcrun simctl delete ABCD", "tart delete vm1", "git -C /repo worktree remove /repo-wt"] {
+        for ok in ["rm -rf node_modules", "/bin/rm -rf x", "cargo clean", "docker system prune -af", "fullstop status", "du -sh . | sort -h | tail -5", "echo hi", "kill 1234", "xcrun simctl delete ABCD", "tart delete vm1",
+            "/bin/fullstop status 2>&1", "wc -l ticks 2>/dev/null", "fullstop status; wc -l ticks", "rm -rf a && rm -rf b",
+            "ls a || ls b", "rm -rf x >/dev/null 2>&1", "git -C /repo worktree remove /repo-wt"] {
             assert!(is_cleanup(ok), "{ok}");
         }
-        for bad in ["npm install", "rm -rf x && npm install", "cargo build", "docker run x", "echo $(rm x)", "xcrun simctl boot ABCD", "tart run vm1", "du -sh . | xargs rm", "echo x > big", "rm x || npm i", "git -C /repo push", "git -c alias.x=!y worktree remove z"] {
+        for bad in ["npm install", "rm -rf x && npm install", "cargo build", "docker run x", "echo $(rm x)", "xcrun simctl boot ABCD", "tart run vm1", "du -sh . | xargs rm", "echo x > big", "rm x || npm i", "fullstop status; npm i", "rm x 2>&1 > big", "ls & npm i", "git -C /repo push", "git -c alias.x=!y worktree remove z"] {
             assert!(!is_cleanup(bad), "{bad}");
         }
     }
