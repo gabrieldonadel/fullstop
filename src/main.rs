@@ -313,8 +313,14 @@ impl Terminal {
     /// process of that terminal that runs now, or from the usual install directories.
     fn key_command(&self, procs: &[Proc]) -> KeyCommand {
         let exe_of_pid = |pid: u32| procs.iter().find(|p| p.pid == pid).and_then(|p| p.exe.clone());
+        // Linux cuts a process name to 15 characters (`wezterm-mux-ser`), so the
+        // file name of the program is compared too.
         let exe_of_name = |names: &[&str]| {
-            procs.iter().find(|p| names.contains(&stem(&p.name).as_str())).and_then(|p| p.exe.clone())
+            let named = |p: &&Proc| {
+                let file = p.exe.as_ref().and_then(|exe| exe.file_stem()).and_then(|name| name.to_str());
+                names.contains(&stem(&p.name).as_str()) || file.is_some_and(|file| names.contains(&file))
+            };
+            procs.iter().find(named).and_then(|p| p.exe.clone())
         };
         let installed = |name: &str| {
             let dirs = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"].map(PathBuf::from);
@@ -1206,6 +1212,21 @@ mod tests {
         assert_eq!(command.args, ["cli", "send-text", "--pane-id", "7", "--no-paste"]);
         assert_eq!(command.env, [("WEZTERM_UNIX_SOCKET".to_string(), "/run/w/gui-sock-9".to_string())]);
         assert_eq!(command.stdin, Some(&b"\x02"[..]));
+        // Only the mux server runs, and Linux cut its name to 15 characters.
+        let dir = std::env::temp_dir().join(format!("fullstop-wezterm-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("wezterm"), "").unwrap();
+        let server = Proc {
+            pid: 5,
+            parent: None,
+            name: "wezterm-mux-ser".into(),
+            cmd: vec![],
+            exe: Some(dir.join("wezterm-mux-server")),
+            started: 0,
+            terminal: None,
+        };
+        assert_eq!(wezterm.key_command(&[server]).program, dir.join("wezterm"));
+        std::fs::remove_dir_all(&dir).unwrap();
 
         let kitty = terminal_of(&environ(&["KITTY_LISTEN_ON=unix:/tmp/kitty-1", "KITTY_WINDOW_ID=3", "KITTY_PID=77"])).unwrap();
         let command = kitty.key_command(&none);

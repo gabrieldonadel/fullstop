@@ -226,6 +226,7 @@ If it reports LOW DISK, delete the suggested paths, then try the command again.
 | Freeze and resume, Windows | Tested in CI: the test checks only that Windows accepts the calls. |
 | Hook with Claude Code input | Tested by hand with sample JSON. |
 | Hook in Codex, Gemini, Grok Build, Cursor | From the documentation only. Not run in a live harness. |
+| Background key | Tested by hand with the real daemon: tmux and GNU screen on macOS; Zellij 0.46, WezTerm (GUI and mux server) and kitty 0.51 on Linux. |
 | OpenCode plugin | Not tested. It uses the V1 plugin API. |
 | `install`, `uninstall` and `config` | Tested on macOS against a fake home directory. |
 | Install script and service steps | Tested in the release workflow on Linux, macOS and Windows: download, daemon start, hook registration, uninstall. |
