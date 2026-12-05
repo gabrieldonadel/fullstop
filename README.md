@@ -1,4 +1,13 @@
-# fullstop
+<p align="center">
+  <a href="https://fullstop-website.expo.app"><img src="assets/logo.svg" width="120" height="120" alt="fullstop logo: a stop sign with a drive"></a>
+</p>
+
+<h1 align="center">fullstop</h1>
+
+<p align="center"><strong>Full? Stop.</strong></p>
+
+<p align="center">Never get your agents stuck because of a full hard drive.<br>
+<a href="https://fullstop-website.expo.app">fullstop-website.expo.app</a></p>
 
 Stops a headless agent machine before its disk is full.
 

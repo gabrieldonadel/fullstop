@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="96" height="96" viewBox="0 0 96 96" role="img" aria-label="fullstop logo">
+  <path d="M29.8 4H66.2L92 29.8V66.2L66.2 92H29.8L4 66.2V29.8Z" fill="#11181c"/>
+  <path d="M31 27H65a3 3 0 0 1 2.7 1.7L78 50V66a5 5 0 0 1-5 5H23a5 5 0 0 1-5-5V50L28.3 28.7A3 3 0 0 1 31 27Z" fill="#ffffff"/>
+  <path d="M18 49.5H78" fill="none" stroke="#11181c" stroke-width="3"/>
+  <path d="M27 60.5H44" fill="none" stroke="#11181c" stroke-width="3.5" stroke-linecap="round"/>
+  <circle cx="66" cy="60.5" r="6" fill="#cf222e"/>
+</svg>
