@@ -16,7 +16,13 @@ It never deletes files. The agent decides.
 `fullstop status --list` shows the list at any time. It has two groups:
 
 - **Safe to delete**, each with the command to run: caches, build output, the trash, and git worktrees that have no uncommitted changes and no git activity for 14 days.
-- **Check first**: git worktrees with uncommitted changes or recent activity. The list shows the path only, with no command.
+- **Check first**: items that are possibly in use or that possibly contain work that is not saved.
+  - git worktrees with uncommitted changes or recent activity (path only, no command)
+  - Android system images, NDK versions and emulator devices
+  - iOS simulator devices and Tart virtual machines
+  - large files and directories in `/tmp`
+
+The list also shows processes that hold 1 GB or more of deleted files open. The space of such a file returns only when the process stops. Agent processes are not in that list.
 
 The scan looks for worktrees up to 5 directory levels below the home directory. Limits of the scan:
 

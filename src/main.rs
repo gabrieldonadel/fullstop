@@ -294,7 +294,7 @@ fn resume(cfg: &Cfg) {
 // ---------- suggestions ----------
 
 /// Caches that tools create again when they are missing. Relative to the home directory.
-const HOME_CACHES: [&str; 16] = [
+const HOME_CACHES: [&str; 17] = [
     ".npm/_cacache",
     ".cache",
     ".bun/install/cache",
@@ -306,6 +306,7 @@ const HOME_CACHES: [&str; 16] = [
     "Library/Caches",
     "Library/Developer/Xcode/DerivedData",
     "Library/Developer/CoreSimulator/Caches",
+    "Library/Developer/Xcode/iOS DeviceSupport",
     "Library/pnpm/store",
     "AppData/Local/npm-cache",
     "AppData/Local/pip/Cache",
@@ -314,6 +315,24 @@ const HOME_CACHES: [&str; 16] = [
 ];
 /// Trash directories, relative to the home directory. The command deletes the content.
 // ponytail: no Windows Recycle Bin. It needs `Clear-RecycleBin`; add it if Windows machines use the bin.
+/// (parent directory, note, delete command). Relative paths are below the home
+/// directory. With no command, the suggestion is `rm -rf <path>`; with a command,
+/// it is `<command> <name of the child>`.
+const CHECK_FIRST_PARENTS: [(&str, &str, Option<&str>); 13] = [
+    ("Library/Android/sdk/system-images", "Android system image, get it again with sdkmanager", None),
+    ("Library/Android/sdk/ndk", "Android NDK version, get it again with sdkmanager", None),
+    ("Android/Sdk/system-images", "Android system image, get it again with sdkmanager", None),
+    ("Android/Sdk/ndk", "Android NDK version, get it again with sdkmanager", None),
+    ("AppData/Local/Android/Sdk/system-images", "Android system image, get it again with sdkmanager", None),
+    ("AppData/Local/Android/Sdk/ndk", "Android NDK version, get it again with sdkmanager", None),
+    ("/opt/homebrew/share/android-commandlinetools/system-images", "Android system image of a second SDK", None),
+    ("/opt/homebrew/share/android-commandlinetools/ndk", "Android NDK version of a second SDK", None),
+    (".android/avd", "Android emulator device", None),
+    ("Library/Developer/CoreSimulator/Devices", "iOS simulator device, see `xcrun simctl list devices`", Some("xcrun simctl delete")),
+    (".tart/vms", "Tart virtual machine", Some("tart delete")),
+    ("/tmp", "temporary file, possibly in use", None),
+    ("/var/tmp", "temporary file, possibly in use", None),
+];
 const TRASH: [&str; 2] = [".Trash", ".local/share/Trash"];
 /// Build output directories to find below the current directory.
 const WORKSPACE_DIRS: [&str; 4] = ["node_modules", "target", ".next", "DerivedData"];
@@ -420,33 +439,75 @@ fn inspect_worktree(dir: &Path) -> Option<Worktree> {
     Some(Worktree { main, dirty: !git_reports_clean(dir), idle_days })
 }
 
-/// True only when `git status` reports no change in time. If git fails, hangs,
-/// or prints much output, the worktree counts as dirty, which is the safe result.
-fn git_reports_clean(dir: &Path) -> bool {
-    use std::process::{Command, Stdio};
-    let child = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        // No file monitor daemon: a daemon that git starts can keep the output pipe open.
-        .args(["--no-optional-locks", "-c", "core.fsmonitor=false", "status", "--porcelain"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn();
-    let Ok(mut child) = child else { return false };
-    // ponytail: poll with a 10 second limit. Output larger than the pipe buffer
-    // blocks git until the limit, and such a worktree is dirty in each case.
-    for _ in 0..200 {
-        if let Ok(Some(status)) = child.try_wait() {
-            let mut out = String::new();
-            let read = child.stdout.take().map(|mut pipe| pipe.read_to_string(&mut out));
-            return status.success() && read.is_some_and(|r| r.is_ok()) && out.is_empty();
+/// Runs a command and returns its stdout. None when it fails or does not end in time.
+/// A thread reads the output, so much output or a child that keeps the pipe open cannot block.
+fn output_with_limit(command: &mut std::process::Command, limit: Duration) -> Option<String> {
+    use std::process::Stdio;
+    let mut child = command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    let mut pipe = child.stdout.take()?;
+    let (sender, output) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut out = String::new();
+        let _ = pipe.read_to_string(&mut out);
+        let _ = sender.send(out);
+    });
+    match output.recv_timeout(limit) {
+        Ok(out) => child.wait().is_ok_and(|status| status.success()).then_some(out),
+        Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            None
         }
-        std::thread::sleep(Duration::from_millis(50));
     }
-    let _ = child.kill();
-    let _ = child.wait();
-    false
+}
+
+/// True only when `git status` reports no change in time. If git fails or
+/// hangs, the worktree counts as dirty, which is the safe result.
+fn git_reports_clean(dir: &Path) -> bool {
+    let mut git = std::process::Command::new("git");
+    // No file monitor daemon: a daemon that git starts can keep the output pipe open.
+    git.arg("-C").arg(dir).args(["--no-optional-locks", "-c", "core.fsmonitor=false", "status", "--porcelain"]);
+    output_with_limit(&mut git, Duration::from_secs(10)).is_some_and(|out| out.is_empty())
+}
+
+/// Deleted files that a process still holds open: (size, pid, process name).
+/// The disk space of such a file returns only when the process stops. A frozen
+/// writer is the usual case: the agent deletes its output file, but the space stays in use.
+fn deleted_open_files(agents: &[String]) -> Vec<(u64, u32, String)> {
+    let mut by_pid: HashMap<u32, (u64, String)> = HashMap::new();
+    if cfg!(target_os = "linux") {
+        for process in fs::read_dir("/proc").into_iter().flatten().flatten() {
+            let Ok(pid) = process.file_name().to_string_lossy().parse::<u32>() else { continue };
+            for fd in fs::read_dir(process.path().join("fd")).into_iter().flatten().flatten() {
+                let deleted = fs::read_link(fd.path()).is_ok_and(|target| target.to_string_lossy().ends_with(" (deleted)"));
+                if let (true, Ok(meta)) = (deleted, fs::metadata(fd.path())) {
+                    let name = fs::read_to_string(process.path().join("comm")).unwrap_or_default();
+                    by_pid.entry(pid).or_insert((0, name.trim().to_string())).0 += meta.len();
+                }
+            }
+        }
+    } else if cfg!(target_os = "macos") {
+        // `+L1` selects open files with no directory entry.
+        // Columns: COMMAND PID USER FD TYPE DEVICE SIZE/OFF NLINK NODE NAME
+        let mut lsof = std::process::Command::new("lsof");
+        lsof.args(["-nP", "+L1"]);
+        for line in output_with_limit(&mut lsof, Duration::from_secs(10)).unwrap_or_default().lines() {
+            let columns: Vec<&str> = line.split_whitespace().collect();
+            if let (Some(pid), Some(size)) = (columns.get(1).and_then(|c| c.parse().ok()), columns.get(6).and_then(|c| c.parse::<u64>().ok())) {
+                by_pid.entry(pid).or_insert((0, columns[0].to_string())).0 += size;
+            }
+        }
+    }
+    // Many programs hold small deleted temporary files open, so only 1 GB or more
+    // counts. Agents are not listed: an agent must not get the idea to stop itself.
+    // ponytail: the same file open two times in one process counts two times.
+    let mut all: Vec<(u64, u32, String)> = by_pid
+        .into_iter()
+        .filter(|(_, (size, name))| *size >= GB && !agents.contains(&stem(name)))
+        .map(|(pid, (size, name))| (size, pid, name))
+        .collect();
+    all.sort_by(|a, b| b.0.cmp(&a.0));
+    all
 }
 
 /// Finds the candidates and sends each one with its size. The three sources
@@ -466,6 +527,19 @@ fn scan(results: std::sync::mpsc::Sender<Suggestion>) {
     }
     for trash in TRASH.map(|t| home.join(t)) {
         measure(&results, trash.clone(), format!("rm -rf {}/*", quote(&trash)), "trash".into(), true);
+    }
+    // Items that the user can get again, but that are possibly in use. Each
+    // child directory is one candidate, so that the agent can keep the one it needs.
+    for (dir, note, command) in CHECK_FIRST_PARENTS {
+        let parent = if Path::new(dir).is_absolute() { PathBuf::from(dir) } else { home.join(dir) };
+        for child in fs::read_dir(&parent).into_iter().flatten().flatten().map(|entry| entry.path()) {
+            let name = child.file_name().unwrap_or_default().to_string_lossy();
+            let action = match command {
+                Some(command) => format!("{command} {name}"),
+                None => format!("rm -rf {}", quote(&child)),
+            };
+            measure(&results, child.clone(), action, note.to_string(), false);
+        }
     }
     let build_results = results.clone();
     std::thread::spawn(move || {
@@ -526,37 +600,47 @@ fn low_disk_line(cfg: &Cfg, free: u64) -> String {
     format!("fullstop: LOW DISK. {} free on {} (limit {}).\n{state}", gb(free), cfg.path.display(), gb(cfg.block))
 }
 
-fn suggestion_text() -> String {
+fn suggestion_text(cfg: &Cfg) -> String {
     let (all, complete) = suggestions();
     let list = |safe: bool, max: usize| -> String {
         let lines = all.iter().filter(|s| s.safe == safe).take(max);
         lines.map(|s| format!("  {:>9}  {}   ({})\n", gb(s.size), s.action, s.note)).collect()
     };
-    let (safe, check) = (list(true, 10), list(false, 5));
+    let (safe, check) = (list(true, 10), list(false, 10));
     let mut text = String::new();
     if !safe.is_empty() {
         text += &format!("Safe to delete, largest first. Run the command:\n{safe}");
     }
     if !check.is_empty() {
-        text += &format!("Check first. These worktrees possibly contain work that is not saved:\n{check}");
+        text += &format!("Check first. Delete only what is not in use and has no work that is not saved:\n{check}");
     }
     if !complete {
         text += &format!("The scan stopped after {} seconds, so this list is not complete.\n", SCAN_LIMIT.as_secs());
     }
-    text + "Also consider: docker system prune, old log files."
+    // Item 4: space that a delete does not give back.
+    let held = deleted_open_files(&cfg.agents);
+    if !held.is_empty() {
+        text += "Deleted files that a process still holds open. The space returns only when the process stops.\n\
+                 Stop a process in this list only if its work is not necessary:\n";
+        for (size, pid, name) in held.iter().take(5) {
+            text += &format!("  {:>9}  process {pid}   ({name})\n", gb(*size));
+        }
+    }
+    text + "Also consider: docker system prune, old log files.\n\
+            If a delete does not increase the free space, a process still holds the file open. Stop that process."
 }
 
 fn status_text(cfg: &Cfg, free: u64, list_always: bool) -> String {
     if free >= cfg.block {
         let ok = format!("fullstop: OK. {} free on {} (limit {}).", gb(free), cfg.path.display(), gb(cfg.block));
-        return if list_always { format!("{ok}\n{}", suggestion_text()) } else { ok };
+        return if list_always { format!("{ok}\n{}", suggestion_text(cfg)) } else { ok };
     }
     format!(
         "{}\nOnly commands that delete or list files are permitted.\n\
          Delete files until {} is free. Work then continues automatically.\n{}",
         low_disk_line(cfg, free),
         gb(cfg.block),
-        suggestion_text()
+        suggestion_text(cfg)
     )
 }
 
@@ -569,7 +653,10 @@ const CLEANUP: &[&str] = &[
     "git clean", "git worktree remove", "git worktree prune", "cargo clean",
     "npm cache clean", "pnpm store prune", "yarn cache clean", "go clean",
     // Commands that only read, so that the agent can look for large files.
-    "ls", "dir", "du", "df", "echo", "cat", "sort", "head", "tail", "grep", "wc",
+    "ls", "dir", "du", "df", "echo", "cat", "sort", "head", "tail", "grep", "wc", "ps", "lsof",
+    "xcrun simctl list", "tart list",
+    // Commands that stop a process or remove a device or virtual machine.
+    "kill", "pkill", "xcrun simctl delete", "tart delete",
 ];
 
 fn is_cleanup(command: &str) -> bool {
@@ -706,10 +793,10 @@ mod tests {
 
     #[test]
     fn permits_only_plain_cleanup_commands() {
-        for ok in ["rm -rf node_modules", "/bin/rm -rf x", "cargo clean", "docker system prune -af", "fullstop status", "du -sh . | sort -h | tail -5", "echo hi", "git -C /repo worktree remove /repo-wt"] {
+        for ok in ["rm -rf node_modules", "/bin/rm -rf x", "cargo clean", "docker system prune -af", "fullstop status", "du -sh . | sort -h | tail -5", "echo hi", "kill 1234", "xcrun simctl delete ABCD", "tart delete vm1", "git -C /repo worktree remove /repo-wt"] {
             assert!(is_cleanup(ok), "{ok}");
         }
-        for bad in ["npm install", "rm -rf x && npm install", "cargo build", "docker run x", "echo $(rm x)", "du -sh . | xargs rm", "echo x > big", "rm x || npm i", "git -C /repo push", "git -c alias.x=!y worktree remove z"] {
+        for bad in ["npm install", "rm -rf x && npm install", "cargo build", "docker run x", "echo $(rm x)", "xcrun simctl boot ABCD", "tart run vm1", "du -sh . | xargs rm", "echo x > big", "rm x || npm i", "git -C /repo push", "git -c alias.x=!y worktree remove z"] {
             assert!(!is_cleanup(bad), "{bad}");
         }
     }
