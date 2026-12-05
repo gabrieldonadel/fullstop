@@ -14,7 +14,7 @@ Sizes are in GiB (1 GiB = 1024 × 1024 × 1024 bytes). On a small disk, the defa
 ## What a frozen agent sees
 
 - Only shell commands of the agent are frozen. Its MCP servers continue to run, so the agent can report and do the cleanup.
-- An agent that runs Claude Code in a tmux pane does not wait. `fullstop` sends the Ctrl+B key to that pane, and Claude Code moves the frozen command to the background immediately. The `background-key-agents` setting controls this (`none` turns it off).
+- An agent that runs Claude Code in tmux, GNU screen, Zellij (0.44 or later), WezTerm or kitty does not wait. `fullstop` sends the Ctrl+B key to the pane of the agent, and Claude Code moves the frozen command to the background immediately. kitty needs remote control with a socket (`allow_remote_control` and `listen_on`). The `background-key-agents` setting controls this (`none` turns it off).
 - Other agents wait for a frozen command until the tool time limit of the harness. Claude Code 2.1.331 then moves the command to the background (default: after 120 seconds), and the agent continues. The command is not lost.
 - At that moment, a second hook tells the agent that its command is paused and not lost, and that it must run `fullstop status`. This hook is registered for Claude Code and Tuft.
 - The next command of the agent is blocked with the low-disk message, and the rule in the instruction file tells it to run `fullstop status`.
@@ -108,7 +108,7 @@ A change applies immediately. No restart is necessary.
 | `path` | home directory | A path on the disk to guard. |
 | `agents` | `claude,codex,gemini,cursor-agent,grok,opencode` | Agent process names. |
 | `also-freeze` | `GradleDaemon,KotlinCompileDaemon` | Texts that mark build daemons. A process with an argument that ends with one of them is frozen too. |
-| `background-key-agents` | `claude` | Agents in tmux that get the Ctrl+B key when their command is frozen. |
+| `background-key-agents` | `claude` | Agents that get the Ctrl+B key through their terminal when their command is frozen. |
 | `auto-update` | `on` | The daemon installs new releases. |
 
 The settings are in `~/.config/fullstop/config`. An environment variable such as `FULLSTOP_MIN_FREE_GB` has priority over the file.

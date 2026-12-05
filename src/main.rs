@@ -32,8 +32,9 @@ settings (an environment variable such as FULLSTOP_MIN_FREE_GB has priority):
   also-freeze    comma-separated texts. A process with an argument that ends with one
                  of them is frozen too (default: GradleDaemon,KotlinCompileDaemon)
   auto-update    on or off (default on)
-  background-key-agents  agents in tmux that get the Ctrl+B key when their command is
-                 frozen, so that they do not wait (default: claude; `none` turns it off)";
+  background-key-agents  agents that get the Ctrl+B key when their command is frozen, so
+                 that they do not wait. For agents in tmux, screen, Zellij, WezTerm or
+                 kitty (default: claude; `none` turns it off)";
 
 struct Cfg {
     /// Below this, the hook blocks new commands. Never lower than `min_free`.
@@ -172,8 +173,8 @@ struct Proc {
     exe: Option<PathBuf>,
     /// Start time, in seconds since the Unix epoch.
     started: u64,
-    /// The tmux pane that the process runs in: (socket, pane id, PID of the tmux server).
-    tmux: Option<(String, String, u32)>,
+    /// The terminal pane that the process runs in, if fullstop can send a key to it.
+    terminal: Option<Terminal>,
 }
 
 fn stem(s: &str) -> String {
@@ -248,49 +249,178 @@ fn snapshot() -> Vec<Proc> {
             cmd: p.cmd().iter().map(|a| a.to_string_lossy().into_owned()).collect(),
             exe: p.exe().map(Path::to_path_buf),
             started: p.start_time(),
-            tmux: tmux_pane(p.environ()),
+            terminal: terminal_of(p.environ()),
         })
         .collect()
 }
 
-/// Reads `TMUX=<socket>,<server pid>,<session>` and `TMUX_PANE=%<n>` from the environment of a process.
-fn tmux_pane(environ: &[std::ffi::OsString]) -> Option<(String, String, u32)> {
-    let var = |name: &str| environ.iter().find_map(|v| v.to_str()?.strip_prefix(name).map(str::to_string));
-    let tmux = var("TMUX=")?;
-    let mut parts = tmux.split(',');
-    Some((parts.next()?.to_string(), var("TMUX_PANE=")?, parts.next()?.parse().ok()?))
+/// A terminal program that can send input to one of its panes on request of
+/// another process. Each variant holds what the environment of the agent gives.
+#[derive(Clone, Debug, PartialEq)]
+enum Terminal {
+    /// `TMUX=<socket>,<server pid>,<session>` and `TMUX_PANE=%<n>`
+    Tmux { socket: String, pane: String, server: u32 },
+    /// `STY=<pid>.<name>` and `WINDOW=<n>`, optionally `SCREENDIR`
+    Screen { session: String, window: String, dir: Option<String> },
+    /// `ZELLIJ_SESSION_NAME` and `ZELLIJ_PANE_ID`. Pane targets need Zellij 0.44 or later.
+    Zellij { session: String, pane: String },
+    /// `WEZTERM_UNIX_SOCKET` and `WEZTERM_PANE`
+    WezTerm { socket: String, pane: String },
+    /// `KITTY_LISTEN_ON` and `KITTY_WINDOW_ID`. kitty sets the first one only when
+    /// the user has enabled remote control with a socket.
+    Kitty { listen_on: String, window: String, pid: Option<u32> },
 }
 
-/// A request to send the "move to background" key to an agent in a tmux pane.
+/// Finds the terminal of a process from its environment. A multiplexer runs
+/// inside a terminal program, so the multiplexers come first: the innermost one
+/// has the pane of the agent.
+fn terminal_of(environ: &[std::ffi::OsString]) -> Option<Terminal> {
+    let var = |name: &str| {
+        environ.iter().find_map(|v| v.to_str()?.strip_prefix(name)?.strip_prefix('=').map(str::to_string)).filter(|v| !v.is_empty())
+    };
+    if let (Some(tmux), Some(pane)) = (var("TMUX"), var("TMUX_PANE")) {
+        let mut parts = tmux.split(',');
+        if let (Some(socket), Some(Ok(server))) = (parts.next(), parts.next().map(str::parse)) {
+            return Some(Terminal::Tmux { socket: socket.to_string(), pane, server });
+        }
+    }
+    if let (Some(session), Some(window)) = (var("STY"), var("WINDOW")) {
+        return Some(Terminal::Screen { session, window, dir: var("SCREENDIR") });
+    }
+    if let (Some(session), Some(pane)) = (var("ZELLIJ_SESSION_NAME"), var("ZELLIJ_PANE_ID")) {
+        return Some(Terminal::Zellij { session, pane });
+    }
+    if let (Some(socket), Some(pane)) = (var("WEZTERM_UNIX_SOCKET"), var("WEZTERM_PANE")) {
+        return Some(Terminal::WezTerm { socket, pane });
+    }
+    if let (Some(listen_on), Some(window)) = (var("KITTY_LISTEN_ON"), var("KITTY_WINDOW_ID")) {
+        return Some(Terminal::Kitty { listen_on, window, pid: var("KITTY_PID").and_then(|pid| pid.parse().ok()) });
+    }
+    None
+}
+
+/// A command that sends the Ctrl+B key (the byte 0x02) to one pane.
+#[derive(Debug, PartialEq)]
+struct KeyCommand {
+    program: PathBuf,
+    args: Vec<String>,
+    env: Vec<(String, String)>,
+    stdin: Option<&'static [u8]>,
+}
+
+impl Terminal {
+    /// The daemon of a service has a short PATH, so the program comes from a
+    /// process of that terminal that runs now, or from the usual install directories.
+    fn key_command(&self, procs: &[Proc]) -> KeyCommand {
+        let exe_of_pid = |pid: u32| procs.iter().find(|p| p.pid == pid).and_then(|p| p.exe.clone());
+        let exe_of_name = |names: &[&str]| {
+            procs.iter().find(|p| names.contains(&stem(&p.name).as_str())).and_then(|p| p.exe.clone())
+        };
+        let installed = |name: &str| {
+            let dirs = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"].map(PathBuf::from);
+            let home_dirs = [".cargo/bin", ".local/bin"].map(|dir| home().join(dir));
+            dirs.into_iter().chain(home_dirs).map(|dir| dir.join(name)).find(|path| path.exists()).unwrap_or_else(|| name.into())
+        };
+        let strings = |args: &[&str]| args.iter().map(|arg| arg.to_string()).collect();
+        let command = |program, args, env, stdin| KeyCommand { program, args, env, stdin };
+        match self {
+            Terminal::Tmux { socket, pane, server } => {
+                let program = exe_of_pid(*server).unwrap_or_else(|| installed("tmux"));
+                command(program, strings(&["-S", socket, "send-keys", "-t", pane, "C-b"]), vec![], None)
+            }
+            Terminal::Screen { session, window, dir } => {
+                // The session name starts with the PID of the screen server.
+                let server = session.split('.').next().and_then(|pid| pid.parse().ok());
+                let program = server.and_then(exe_of_pid).unwrap_or_else(|| installed("screen"));
+                let env = dir.iter().map(|dir| ("SCREENDIR".to_string(), dir.clone())).collect();
+                // The argument is the byte 0x02 itself. screen 4.00.03 (on macOS) does not
+                // read an octal escape here: it types the text `\\002` into the window.
+                command(program, strings(&["-S", session, "-p", window, "-X", "stuff", "\u{2}"]), env, None)
+            }
+            Terminal::Zellij { session, pane } => {
+                let program = exe_of_name(&["zellij"]).unwrap_or_else(|| installed("zellij"));
+                command(program, strings(&["--session", session, "action", "write", "--pane-id", pane, "2"]), vec![], None)
+            }
+            Terminal::WezTerm { socket, pane } => {
+                // `wezterm` is next to the GUI or the mux server program.
+                let near = exe_of_name(&["wezterm-gui", "wezterm-mux-server"]).map(|exe| exe.with_file_name("wezterm"));
+                let program = near.filter(|path| path.exists()).unwrap_or_else(|| installed("wezterm"));
+                let env = vec![("WEZTERM_UNIX_SOCKET".to_string(), socket.clone())];
+                command(program, strings(&["cli", "send-text", "--pane-id", pane, "--no-paste"]), env, Some(b"\x02"))
+            }
+            Terminal::Kitty { listen_on, window, pid } => {
+                let near = pid.and_then(exe_of_pid).map(|exe| exe.with_file_name("kitten"));
+                let program = near.filter(|path| path.exists()).unwrap_or_else(|| installed("kitten"));
+                let target = format!("id:{window}");
+                command(program, strings(&["@", "--to", listen_on, "send-text", "--match", &target, "--stdin"]), vec![], Some(b"\x02"))
+            }
+        }
+    }
+
+    fn label(&self) -> String {
+        match self {
+            Terminal::Tmux { pane, .. } => format!("tmux pane {pane}"),
+            Terminal::Screen { session, window, .. } => format!("screen window {window} of {session}"),
+            Terminal::Zellij { session, pane } => format!("zellij pane {pane} of {session}"),
+            Terminal::WezTerm { pane, .. } => format!("WezTerm pane {pane}"),
+            Terminal::Kitty { window, .. } => format!("kitty window {window}"),
+        }
+    }
+}
+
+/// A request to send the "move to background" key to an agent in a terminal pane.
 struct KeyRequest {
     due: Instant,
-    tmux: PathBuf,
-    socket: String,
-    pane: String,
+    command: KeyCommand,
+    label: String,
 }
 
 /// Claude Code shows its "run in background" key only after a command runs for some seconds.
-const BACKGROUND_KEY: &str = "C-b";
 const BACKGROUND_KEY_MIN_AGE: u64 = 15;
 
 /// An agent waits for a frozen command until the tool time limit of its harness.
-/// The Claude Code terminal UI has a key that moves the command that runs to the
-/// background. The tool call then returns immediately, the agent gets the fullstop
-/// message, and the command stays paused and is not lost. For an agent in a tmux
-/// pane, tmux can send that key. Returns one request for each such agent.
+/// The Claude Code terminal UI has a key, Ctrl+B, that moves the command that runs
+/// to the background. The tool call then returns immediately, the agent gets the
+/// fullstop message, and the command stays paused and is not lost. tmux, screen,
+/// Zellij, WezTerm and kitty can send that key to a pane on request. Returns one
+/// request for each agent that runs in such a pane and has a frozen command.
 fn background_requests(procs: &[Proc], frozen: &[u32], key_agents: &[String], now: u64) -> Vec<KeyRequest> {
     let mut requests = Vec::new();
     for agent in procs.iter().filter(|p| key_agents.contains(&stem(&p.name))) {
-        let Some((socket, pane, server)) = &agent.tmux else { continue };
+        let Some(terminal) = &agent.terminal else { continue };
         // The newest frozen shell of the agent is the tool call that it waits for.
         let newest = procs.iter().filter(|p| p.parent == Some(agent.pid) && frozen.contains(&p.pid)).map(|p| p.started).max();
         let Some(started) = newest else { continue };
-        // The tmux server is possibly not on the PATH of the daemon, so use its binary.
-        let tmux = procs.iter().find(|p| p.pid == *server).and_then(|p| p.exe.clone()).unwrap_or_else(|| "tmux".into());
         let wait = (started + BACKGROUND_KEY_MIN_AGE).saturating_sub(now);
-        requests.push(KeyRequest { due: Instant::now() + Duration::from_secs(wait), tmux, socket: socket.clone(), pane: pane.clone() });
+        requests.push(KeyRequest {
+            due: Instant::now() + Duration::from_secs(wait),
+            command: terminal.key_command(procs),
+            label: terminal.label(),
+        });
     }
     requests
+}
+
+/// Runs the key command with a time limit. True when the terminal accepted it.
+fn send_key(command: &KeyCommand) -> bool {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut process = std::process::Command::new(&command.program);
+    process.args(&command.args).envs(command.env.iter().cloned()).stdout(Stdio::null()).stderr(Stdio::null());
+    process.stdin(if command.stdin.is_some() { Stdio::piped() } else { Stdio::null() });
+    let Ok(mut child) = process.spawn() else { return false };
+    if let (Some(bytes), Some(mut pipe)) = (command.stdin, child.stdin.take()) {
+        let _ = pipe.write_all(bytes); // the pipe closes here, so the program sees the end of its input
+    }
+    for _ in 0..100 {
+        if let Ok(Some(status)) = child.try_wait() {
+            return status.success();
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    false
 }
 
 // ---------- watch / resume ----------
@@ -342,11 +472,8 @@ fn watch(cfg: &Cfg) -> ! {
         let (due, later): (Vec<KeyRequest>, Vec<KeyRequest>) = key_requests.into_iter().partition(|r| r.due <= Instant::now());
         key_requests = later;
         for request in due {
-            let sent = std::process::Command::new(&request.tmux)
-                .args(["-S", &request.socket, "send-keys", "-t", &request.pane, BACKGROUND_KEY])
-                .status();
-            let result = if sent.is_ok_and(|status| status.success()) { "sent" } else { "could not send" };
-            eprintln!("fullstop: {result} the background key to the agent in tmux pane {}", request.pane);
+            let result = if send_key(&request.command) { "sent" } else { "could not send" };
+            eprintln!("fullstop: {result} the background key to the agent in {}", request.label);
         }
         // Never update or restart while processes are frozen or the disk is low:
         // the frozen PIDs are only in this process, and a download uses disk space.
@@ -984,31 +1111,63 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    fn environ(vars: &[&str]) -> Vec<std::ffi::OsString> {
+        vars.iter().map(Into::into).collect()
+    }
+
     #[test]
-    fn requests_the_background_key_for_agents_in_tmux() {
-        let pane = |n: &str| Some(("/tmp/sock".to_string(), n.to_string(), 5));
+    fn requests_the_background_key_for_agents_in_a_terminal() {
+        let pane = |n: &str| Some(Terminal::Tmux { socket: "/tmp/sock".into(), pane: n.into(), server: 5 });
         let procs = [
             Proc { pid: 5, name: "tmux".into(), exe: Some("/opt/bin/tmux".into()), ..Proc::default() },
-            Proc { tmux: pane("%0"), ..proc(10, 9, "claude", &[]) },
+            Proc { terminal: pane("%0"), ..proc(10, 9, "claude", &[]) },
             Proc { started: 100, ..proc(11, 10, "zsh", &[]) }, // an older background task
             Proc { started: 190, ..proc(12, 10, "zsh", &[]) }, // the tool call that the agent waits for
-            Proc { tmux: pane("%1"), ..proc(20, 9, "claude", &[]) }, // no frozen command
-            proc(30, 9, "claude", &[]),                              // not in tmux
+            Proc { terminal: pane("%1"), ..proc(20, 9, "claude", &[]) }, // no frozen command
+            proc(30, 9, "claude", &[]),                                  // not in a terminal that takes keys
             Proc { started: 150, ..proc(31, 30, "zsh", &[]) },
-            Proc { tmux: pane("%2"), ..proc(40, 9, "codex", &[]) }, // other harness: the key is not known
+            Proc { terminal: pane("%2"), ..proc(40, 9, "codex", &[]) }, // other harness: the key is not known
             Proc { started: 150, ..proc(41, 40, "zsh", &[]) },
         ];
         let requests = background_requests(&procs, &[11, 12, 31, 41], &["claude".to_string()], 200);
         assert_eq!(requests.len(), 1);
-        assert_eq!((requests[0].pane.as_str(), requests[0].socket.as_str()), ("%0", "/tmp/sock"));
-        assert_eq!(requests[0].tmux, PathBuf::from("/opt/bin/tmux"));
+        assert_eq!(requests[0].label, "tmux pane %0");
+        assert_eq!(requests[0].command.program, PathBuf::from("/opt/bin/tmux"));
+        assert_eq!(requests[0].command.args, ["-S", "/tmp/sock", "send-keys", "-t", "%0", "C-b"]);
         // The command started 10 seconds before, so the key waits 5 more seconds.
         let wait = requests[0].due.duration_since(Instant::now()).as_secs_f64();
         assert!((4.0..=5.0).contains(&wait), "{wait}");
+    }
 
-        let env: Vec<std::ffi::OsString> = ["A=1", "TMUX=/s/sock,675,0", "TMUX_PANE=%3"].iter().map(Into::into).collect();
-        assert_eq!(tmux_pane(&env), Some(("/s/sock".into(), "%3".into(), 675)));
-        assert_eq!(tmux_pane(&env[..2]), None);
+    #[test]
+    fn finds_the_terminal_and_builds_the_key_command() {
+        let none: [Proc; 0] = [];
+        let tmux = terminal_of(&environ(&["A=1", "TMUX=/s/sock,675,0", "TMUX_PANE=%3", "KITTY_LISTEN_ON=unix:/k", "KITTY_WINDOW_ID=1"]));
+        assert_eq!(tmux, Some(Terminal::Tmux { socket: "/s/sock".into(), pane: "%3".into(), server: 675 }), "the multiplexer wins");
+        assert_eq!(terminal_of(&environ(&["TMUX=/s/sock,675,0"])), None);
+        assert_eq!(terminal_of(&environ(&["TERM_PROGRAM=Apple_Terminal"])), None);
+
+        let screen = terminal_of(&environ(&["STY=812.pts-0.host", "WINDOW=2", "SCREENDIR=/run/s"])).unwrap();
+        let command = screen.key_command(&[Proc { pid: 812, exe: Some("/usr/bin/screen".into()), ..Proc::default() }]);
+        assert_eq!(command.program, PathBuf::from("/usr/bin/screen"));
+        assert_eq!(command.args, ["-S", "812.pts-0.host", "-p", "2", "-X", "stuff", "\u{2}"]);
+        assert_eq!(command.env, [("SCREENDIR".to_string(), "/run/s".to_string())]);
+
+        let zellij = terminal_of(&environ(&["ZELLIJ=0", "ZELLIJ_SESSION_NAME=work", "ZELLIJ_PANE_ID=4"])).unwrap();
+        assert_eq!(zellij.key_command(&none).args, ["--session", "work", "action", "write", "--pane-id", "4", "2"]);
+
+        let wezterm = terminal_of(&environ(&["WEZTERM_UNIX_SOCKET=/run/w/gui-sock-9", "WEZTERM_PANE=7"])).unwrap();
+        let command = wezterm.key_command(&none);
+        assert_eq!(command.args, ["cli", "send-text", "--pane-id", "7", "--no-paste"]);
+        assert_eq!(command.env, [("WEZTERM_UNIX_SOCKET".to_string(), "/run/w/gui-sock-9".to_string())]);
+        assert_eq!(command.stdin, Some(&b"\x02"[..]));
+
+        let kitty = terminal_of(&environ(&["KITTY_LISTEN_ON=unix:/tmp/kitty-1", "KITTY_WINDOW_ID=3", "KITTY_PID=77"])).unwrap();
+        let command = kitty.key_command(&none);
+        assert_eq!(command.args, ["@", "--to", "unix:/tmp/kitty-1", "send-text", "--match", "id:3", "--stdin"]);
+        assert_eq!(command.stdin, Some(&b"\x02"[..]));
+        // kitty with no remote control socket: fullstop cannot send a key.
+        assert_eq!(terminal_of(&environ(&["KITTY_WINDOW_ID=3", "KITTY_PID=77"])), None);
     }
 
     #[test]
