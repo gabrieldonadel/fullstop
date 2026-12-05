@@ -434,13 +434,19 @@ fn stop_other_daemons() -> usize {
 
 fn watch(cfg: &Cfg, service: bool) -> ! {
     if service {
-        freeze::detach_console();
+        // The log file is next to the binary: %LOCALAPPDATA%\fullstop\fullstop.log.
+        let log = env::current_exe().map_or_else(|_| "fullstop.log".into(), |exe| exe.with_file_name("fullstop.log"));
+        freeze::detach_console(&log);
     }
     // A daemon that was ended left its frozen processes stopped: the list of them
     // was only in its memory. If the disk is not low now, resume all of them.
     if free(cfg) >= cfg.resume {
-        for pid in targets(&snapshot(), &cfg.agents, &cfg.also_freeze) {
+        let pids = targets(&snapshot(), &cfg.agents, &cfg.also_freeze);
+        for &pid in &pids {
             freeze::set_frozen(pid, false);
+        }
+        if !pids.is_empty() {
+            eprintln!("fullstop: the disk is not low, sent the resume signal to {} processes at start", pids.len());
         }
     }
     eprintln!(
@@ -607,8 +613,9 @@ fn delete_command(path: &Path, content_only: bool) -> String {
     let path = path.display().to_string();
     if env::var_os("MSYSTEM").is_some() {
         // Git Bash: `rm` exists, and a backslash is an escape character there.
+        // The `*` is outside the quotes: bash does not expand it inside them.
         let slash = if content_only { "/" } else { "" };
-        return format!("rm -rf \"{}{slash}{star}\"", path.replace('\\', "/"));
+        return format!("rm -rf \"{}{slash}\"{star}", path.replace('\\', "/"));
     }
     let slash = if content_only { "\\" } else { "" };
     format!("Remove-Item -Recurse -Force \"{}{slash}{star}\"", path.replace('/', "\\"))
@@ -931,7 +938,7 @@ const CLEANUP: &[&str] = &[
     "get-childitem", "gci", "get-item", "get-content", "type", "findstr", "measure-object", "sort-object",
     "select-object", "where-object", "get-psdrive", "get-volume", "get-process",
     // Commands that stop a process or remove a device or virtual machine.
-    "kill", "pkill", "taskkill", "stop-process", "xcrun simctl delete", "tart delete",
+    "kill", "pkill", "taskkill", "stop-process", "clear-recyclebin", "xcrun simctl delete", "tart delete",
 ];
 
 fn is_cleanup(command: &str) -> bool {

@@ -17,7 +17,15 @@ fn asset() -> String {
 
 /// Runs a command. Returns its stdout when the command succeeds.
 fn out(program: impl AsRef<std::ffi::OsStr>, args: &[&str]) -> Option<String> {
-    let out = Command::new(program).args(args).output().ok()?;
+    let mut command = Command::new(program);
+    command.args(args);
+    // The daemon has no console on Windows. Without this flag, each child opens a console window.
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let out = command.output().ok()?;
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
@@ -87,15 +95,20 @@ pub fn restart(exe: &Path, service: bool) -> std::io::Error {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         // A daemon that Task Scheduler started must start again through Task
         // Scheduler. A direct child is not part of the task: `schtasks /End` and
-        // `fullstop uninstall` do not reach it. The helper waits until this process
-        // is gone, because the task does not start a second instance.
-        let started = if service {
-            let script = "ping -n 3 127.0.0.1 >nul & schtasks /Run /TN fullstop";
-            Command::new("cmd").args(["/c", script]).creation_flags(CREATE_NO_WINDOW).spawn()
-        } else {
-            Command::new(exe).arg("watch").spawn()
-        };
-        match started {
+        // `fullstop uninstall` do not reach it. The task has the instance policy
+        // "stop the existing instance", so a run request ends this process and
+        // starts the new binary.
+        if service {
+            let run = Command::new("schtasks").args(["/Run", "/TN", "fullstop"]).creation_flags(CREATE_NO_WINDOW).status();
+            if let Err(e) = run {
+                return e;
+            }
+            // Task Scheduler ends this process in this time. If it does not, the
+            // daemon continues with the old binary: that is better than no daemon.
+            std::thread::sleep(std::time::Duration::from_secs(20));
+            return std::io::Error::other("Task Scheduler did not replace the daemon");
+        }
+        match Command::new(exe).arg("watch").spawn() {
             Ok(_) => std::process::exit(0),
             Err(e) => e,
         }

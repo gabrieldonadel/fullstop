@@ -66,20 +66,30 @@ pub fn terminate(pid: u32) -> bool {
 
 /// Task Scheduler gives a console program a visible console window. The daemon
 /// leaves that console, so the window closes and nobody can end the daemon by accident.
+/// With no console, the log lines of the daemon go to `log`.
 #[cfg(windows)]
-pub fn detach_console() {
+pub fn detach_console(log: &std::path::Path) {
+    use core::ffi::c_void;
+    use std::os::windows::io::IntoRawHandle;
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn FreeConsole() -> i32;
+        fn SetStdHandle(which: u32, handle: *mut c_void) -> i32;
     }
-    // SAFETY: FreeConsole has no preconditions.
+    const STD_ERROR_HANDLE: u32 = -12i32 as u32;
+    let file = std::fs::OpenOptions::new().create(true).append(true).open(log);
+    // SAFETY: FreeConsole has no preconditions. The file handle is valid, and the
+    // process keeps it for all of its life, so it is not closed.
     unsafe {
         FreeConsole();
+        if let Ok(file) = file {
+            SetStdHandle(STD_ERROR_HANDLE, file.into_raw_handle() as *mut c_void);
+        }
     }
 }
 
 #[cfg(not(windows))]
-pub fn detach_console() {}
+pub fn detach_console(_log: &std::path::Path) {}
 
 #[cfg(test)]
 mod tests {

@@ -169,12 +169,12 @@ pub fn install(with_service: bool) -> Result<(), String> {
 
 pub fn uninstall() {
     let home = crate::home();
-    report("daemon", uninstall_service(&home).map(|()| "stopped and removed".into()));
+    report("daemon", uninstall_service(&home).map(|()| "service removed".into()));
     // A daemon that does not belong to the service (started by hand, or left by an
     // older version after its restart on Windows) must stop too.
     let stopped = crate::stop_other_daemons();
     if stopped > 0 {
-        println!("  daemon: stopped {stopped} more daemon processes");
+        println!("  daemon: stopped {stopped} daemon processes that were not part of the service");
     }
     for h in harnesses("") {
         let dir = home.join(h.dir);
@@ -374,7 +374,7 @@ fn install_service(exe: &Path, home: &Path) -> Result<(), String> {
   <Triggers><LogonTrigger><Enabled>true</Enabled><UserId>{user}</UserId></LogonTrigger></Triggers>
   <Principals><Principal id="Author"><UserId>{user}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>
   <Settings>
-    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <MultipleInstancesPolicy>StopExisting</MultipleInstancesPolicy>
     <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
     <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
     <StartWhenAvailable>true</StartWhenAvailable>
