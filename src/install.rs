@@ -174,7 +174,7 @@ pub fn uninstall() {
     // older version after its restart on Windows) must stop too.
     let stopped = crate::stop_other_daemons();
     if stopped > 0 {
-        println!("  daemon: stopped {stopped} daemon processes that were not part of the service");
+        println!("  daemon: stopped {stopped} daemon process(es) that still ran");
     }
     for h in harnesses("") {
         let dir = home.join(h.dir);
@@ -209,6 +209,11 @@ pub fn uninstall() {
         println!("  Tuft: removed from {removed} sessions");
     }
     let _ = fs::remove_file(crate::config_file());
+    // The daemon logs: next to the binary on Windows, in the Logs folder on macOS.
+    if let Ok(exe) = env::current_exe() {
+        let _ = fs::remove_file(exe.with_file_name("fullstop.log"));
+    }
+    let _ = fs::remove_file(home.join("Library/Logs/fullstop.log"));
     if let Ok(exe) = env::current_exe() {
         println!("\nThe binary stays. Delete it to finish: {}", exe.display());
     }

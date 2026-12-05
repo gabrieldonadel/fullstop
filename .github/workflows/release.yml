@@ -79,7 +79,18 @@ jobs:
           "daemon PID before: $old, after a run request: $new"
           if (@($new).Count -ne 1) { throw "expected one daemon after a run request" }
           if ($new -eq $old) { throw "a run request did not replace the daemon" }
-          Get-Content "$env:LOCALAPPDATA\fullstop\fullstop.log"
+          # The daemon must restart by itself when its binary changes, as after an update.
+          $dir = "$env:LOCALAPPDATA\fullstop"
+          Copy-Item "$dir\fullstop.exe" "$dir\copy.exe"
+          Rename-Item "$dir\fullstop.exe" fullstop.old.exe
+          Rename-Item "$dir\copy.exe" fullstop.exe
+          (Get-Item "$dir\fullstop.exe").LastWriteTime = Get-Date
+          Start-Sleep 20
+          $again = (Get-Process fullstop).Id
+          "daemon PID before the binary change: $new, after: $again"
+          Get-Content "$dir\fullstop.log"
+          if (@($again).Count -ne 1) { throw "expected one daemon after the binary change" }
+          if ($again -eq $new) { throw "the daemon did not restart after the binary change" }
           Get-Content "$HOME\.claude\settings.json"
           & $exe uninstall
           Start-Sleep 2

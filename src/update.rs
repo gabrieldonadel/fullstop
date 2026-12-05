@@ -18,7 +18,8 @@ fn asset() -> String {
 /// Runs a command. Returns its stdout when the command succeeds.
 fn out(program: impl AsRef<std::ffi::OsStr>, args: &[&str]) -> Option<String> {
     let mut command = Command::new(program);
-    command.args(args);
+    // No inherited input: the daemon on Windows has no valid standard handles.
+    command.args(args).stdin(std::process::Stdio::null());
     // The daemon has no console on Windows. Without this flag, each child opens a console window.
     #[cfg(windows)]
     {
@@ -99,7 +100,16 @@ pub fn restart(exe: &Path, service: bool) -> std::io::Error {
         // "stop the existing instance", so a run request ends this process and
         // starts the new binary.
         if service {
-            let run = Command::new("schtasks").args(["/Run", "/TN", "fullstop"]).creation_flags(CREATE_NO_WINDOW).status();
+            // The daemon has no console, so its standard handles are not valid.
+            // A child that inherits them does not start ("The handle is invalid").
+            use std::process::Stdio;
+            let run = Command::new("schtasks")
+                .args(["/Run", "/TN", "fullstop"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
             if let Err(e) = run {
                 return e;
             }
