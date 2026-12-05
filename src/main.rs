@@ -324,6 +324,11 @@ const NO_WORKTREES: [&str; 14] = [
     ".gradle", ".m2", ".local",
 ];
 const WORKTREE_SCAN_DEPTH: usize = 5;
+/// macOS shows a privacy prompt on the first read of these folders, and the read
+/// waits for the answer. The scans do not enter them.
+// ponytail: a repository in ~/Documents is not found. Make this a setting if users keep code there.
+const PRIVATE_DIRS: [&str; 6] = ["Music", "Pictures", "Movies", "Desktop", "Documents", "Downloads"];
+const SCAN_LIMIT: Duration = Duration::from_secs(90);
 /// A worktree with no uncommitted changes and no git activity for this time is safe to remove.
 const OLD_WORKTREE_DAYS: u64 = 14;
 
@@ -357,6 +362,9 @@ fn find_build_dirs(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
             continue;
         }
         let name = entry.file_name().to_string_lossy().into_owned();
+        if PRIVATE_DIRS.contains(&name.as_str()) {
+            continue;
+        }
         let is_cargo_target = name != "target" || dir.join("Cargo.toml").exists();
         if WORKSPACE_DIRS.contains(&name.as_str()) && is_cargo_target {
             out.push(entry.path());
@@ -379,7 +387,8 @@ fn find_worktrees(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
     let Ok(entries) = fs::read_dir(dir) else { return };
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if !entry.file_type().is_ok_and(|t| t.is_dir()) || NO_WORKTREES.contains(&name.as_str()) {
+        let skip = NO_WORKTREES.contains(&name.as_str()) || PRIVATE_DIRS.contains(&name.as_str());
+        if skip || !entry.file_type().is_ok_and(|t| t.is_dir()) {
             continue;
         }
         if worktree_main(&entry.path()).is_some() {
@@ -438,7 +447,9 @@ fn git_reports_clean(dir: &Path) -> bool {
     false
 }
 
-fn suggestions() -> Vec<Suggestion> {
+/// Finds the candidates and sends each one with its size. Each candidate gets
+/// its own thread, because the size scan is most of the time.
+fn scan(results: std::sync::mpsc::Sender<Suggestion>) {
     let home = home();
     let item = |path: PathBuf, action: String, note: String, safe| (path, Suggestion { size: 0, action, note, safe });
     let mut caches: Vec<PathBuf> = HOME_CACHES.iter().map(|c| home.join(c)).collect();
@@ -463,15 +474,34 @@ fn suggestions() -> Vec<Suggestion> {
         let changes = if tree.dirty { "uncommitted changes, " } else { "" };
         all.push(item(dir, action, format!("worktree, {changes}last use {} days ago", tree.idle_days), safe));
     }
-    // The size scan is most of the time, so each candidate gets its own thread.
-    std::thread::scope(|scope| {
-        for (path, suggestion) in &mut all {
-            scope.spawn(move || suggestion.size = dir_size(path));
+    for (path, mut suggestion) in all {
+        let results = results.clone();
+        std::thread::spawn(move || {
+            suggestion.size = dir_size(&path);
+            let _ = results.send(suggestion);
+        });
+    }
+}
+
+/// The suggestions, largest first, and false when the scan did not finish in time.
+/// The scan runs in threads that the process drops at the limit. A file system
+/// call can block with no end: on macOS, the first read of a protected folder
+/// waits for a privacy prompt, and nobody answers it on a headless machine.
+fn suggestions() -> (Vec<Suggestion>, bool) {
+    let (sender, results) = std::sync::mpsc::channel();
+    std::thread::spawn(move || scan(sender));
+    let deadline = Instant::now() + SCAN_LIMIT;
+    let mut all = Vec::new();
+    let complete = loop {
+        match results.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(suggestion) => all.push(suggestion),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break true,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break false,
         }
-    });
-    let mut all: Vec<Suggestion> = all.into_iter().map(|(_, s)| s).filter(|s| s.size >= GB / 10).collect();
+    };
+    all.retain(|s: &Suggestion| s.size >= GB / 10);
     all.sort_by(|a, b| b.size.cmp(&a.size));
-    all
+    (all, complete)
 }
 
 /// First line of each low-disk message: what is blocked or frozen at this free space.
@@ -485,7 +515,7 @@ fn low_disk_line(cfg: &Cfg, free: u64) -> String {
 }
 
 fn suggestion_text() -> String {
-    let all = suggestions();
+    let (all, complete) = suggestions();
     let list = |safe: bool, max: usize| -> String {
         let lines = all.iter().filter(|s| s.safe == safe).take(max);
         lines.map(|s| format!("  {:>9}  {}   ({})\n", gb(s.size), s.action, s.note)).collect()
@@ -497,6 +527,9 @@ fn suggestion_text() -> String {
     }
     if !check.is_empty() {
         text += &format!("Check first. These worktrees possibly contain work that is not saved:\n{check}");
+    }
+    if !complete {
+        text += &format!("The scan stopped after {} seconds, so this list is not complete.\n", SCAN_LIMIT.as_secs());
     }
     text + "Also consider: docker system prune, old log files."
 }

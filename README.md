@@ -18,7 +18,12 @@ It never deletes files. The agent decides.
 - **Safe to delete**, each with the command to run: caches, build output, the trash, and git worktrees that have no uncommitted changes and no git activity for 14 days.
 - **Check first**: git worktrees with uncommitted changes or recent activity. The list shows the path only, with no command.
 
-The scan looks for worktrees up to 5 directory levels below the home directory. The Windows Recycle Bin is not included.
+The scan looks for worktrees up to 5 directory levels below the home directory. Limits of the scan:
+
+- It does not enter `Music`, `Pictures`, `Movies`, `Desktop`, `Documents` and `Downloads`. On macOS, a read of these folders waits for a privacy prompt.
+- It stops after 90 seconds and prints the results that it has.
+- A `git status` call that does not end in 10 seconds puts that worktree in the "check first" group.
+- The Windows Recycle Bin is not included.
 
 ## Install
 
