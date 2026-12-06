@@ -1,6 +1,6 @@
 [package]
 name = "fullstop"
-version = "0.1.0-rc.17"
+version = "0.1.0"
 edition = "2024"
 description = "Full? Stop. Stops a headless agent machine before its disk is full."
 homepage = "https://fullstop.donadel.dev"
