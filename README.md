@@ -6,7 +6,7 @@
 
 <p align="center">Never get your agents stuck because of a full hard drive.</p>
 
-Stops a headless agent machine before its disk is full.
+`fullstop` is a disk space guard for AI coding agents such as Claude Code, Codex CLI, Gemini CLI, Cursor, Grok Build and OpenCode. It stops a headless agent machine before its disk is full, on Linux, macOS and Windows.
 
 `fullstop` has two limits:
 

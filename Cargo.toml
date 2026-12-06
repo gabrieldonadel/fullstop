@@ -2,7 +2,9 @@
 name = "fullstop"
 version = "0.1.0"
 edition = "2024"
-description = "Full? Stop. Stops a headless agent machine before its disk is full."
+description = "Disk space guard for AI coding agents: blocks and freezes agent commands before the disk is full."
+keywords = ["disk-space", "ai-agents", "claude-code", "daemon", "cli"]
+categories = ["command-line-utilities", "development-tools"]
 homepage = "https://fullstop.donadel.dev"
 repository = "https://github.com/gabrieldonadel/fullstop"
 license = "Apache-2.0"
