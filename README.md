@@ -10,12 +10,10 @@ Stops a headless agent machine before its disk is full.
 
 `fullstop` has two limits:
 
-1. **Below 10 GB free**, it blocks new shell commands, except commands that delete or list files. It tells the agent what to delete, largest first.
-2. **Below 3 GB free**, it also freezes the child processes of the agent (builds, installs, tests). It resumes them at 5 GB free.
+1. **Below 10 GiB free**, it blocks new shell commands, except commands that delete or list files. It tells the agent what to delete, largest first.
+2. **Below 3 GiB free**, it also freezes the child processes of the agent (builds, installs, tests). It resumes them at 5 GiB free.
 
 The agent usually gets the message at the first limit and cleans up, so the freeze is the last step.
-
-Sizes are in GiB (1 GiB = 1024 × 1024 × 1024 bytes). On a small disk, the default limits are 15% and 5% of the disk size.
 
 ## Quick install
 
@@ -59,7 +57,7 @@ It never deletes files. The agent decides.
   - iOS simulator devices and Tart virtual machines
   - large files and directories in `/tmp`
 
-The list also shows processes that hold 1 GB or more of deleted files open. The space of such a file returns only when the process stops. Agent processes are not in that list.
+The list also shows processes that hold 1 GiB or more of deleted files open. The space of such a file returns only when the process stops. Agent processes are not in that list.
 
 The scan looks for worktrees up to 5 directory levels below the home directory. Limits of the scan:
 
@@ -102,8 +100,8 @@ Use `fullstop install --no-service` on a machine with no service manager, then s
 
 ```sh
 fullstop config                  # show the settings
-fullstop config min-free-gb 5    # freeze below 5 GB free, block below 12 GB free
-fullstop config block-gb 20      # block below 20 GB free
+fullstop config min-free-gb 5    # freeze below 5 GiB free, block below 12 GiB free
+fullstop config block-gb 20      # block below 20 GiB free
 ```
 
 A change applies immediately. No restart is necessary.
