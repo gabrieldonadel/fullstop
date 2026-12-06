@@ -3,7 +3,7 @@ name = "fullstop"
 version = "0.1.0-rc.17"
 edition = "2024"
 description = "Full? Stop. Stops a headless agent machine before its disk is full."
-homepage = "https://fullstop-website.expo.app"
+homepage = "https://fullstop.donadel.dev"
 repository = "https://github.com/gabrieldonadel/fullstop"
 license = "Apache-2.0"
 

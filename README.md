@@ -1,13 +1,10 @@
 <p align="center">
-  <a href="https://fullstop-website.expo.app"><img src="assets/logo.svg" width="120" height="120" alt="fullstop logo: a stop sign with a drive"></a>
+  <a href="https://fullstop.donadel.dev"><img src="assets/logo.svg" width="120" height="120" alt="fullstop logo: a stop sign with a drive"></a>
 </p>
 
 <h1 align="center">fullstop</h1>
 
-<p align="center"><strong>Full? Stop.</strong></p>
-
-<p align="center">Never get your agents stuck because of a full hard drive.<br>
-<a href="https://fullstop-website.expo.app">fullstop-website.expo.app</a></p>
+<p align="center">Never get your agents stuck because of a full hard drive.</p>
 
 Stops a headless agent machine before its disk is full.
 
@@ -19,6 +16,26 @@ Stops a headless agent machine before its disk is full.
 The agent usually gets the message at the first limit and cleans up, so the freeze is the last step.
 
 Sizes are in GiB (1 GiB = 1024 × 1024 × 1024 bytes). On a small disk, the default limits are 15% and 5% of the disk size.
+
+## Quick install
+
+Paste this into your coding agent:
+
+```text
+Install fullstop by following https://github.com/gabrieldonadel/fullstop/blob/main/skills/install-fullstop/SKILL.md
+```
+
+Or run the installer yourself. It needs no sudo and no Rust.
+
+```sh
+# Linux and macOS
+curl -fsSL https://raw.githubusercontent.com/gabrieldonadel/fullstop/main/install.sh | sh
+```
+
+```powershell
+# Windows
+irm https://raw.githubusercontent.com/gabrieldonadel/fullstop/main/install.ps1 | iex
+```
 
 ## What a frozen agent sees
 
@@ -53,25 +70,9 @@ The scan looks for worktrees up to 5 directory levels below the home directory. 
 
 ## Install
 
-Paste this into your coding agent:
+The fastest procedure is in [Quick install](#quick-install).
 
-```text
-Install fullstop by following https://github.com/gabrieldonadel/fullstop/blob/main/skills/install-fullstop/SKILL.md
-```
-
-Or run the installer yourself. It needs no sudo and no Rust.
-
-```sh
-# Linux and macOS
-curl -fsSL https://raw.githubusercontent.com/gabrieldonadel/fullstop/main/install.sh | sh
-```
-
-```powershell
-# Windows
-irm https://raw.githubusercontent.com/gabrieldonadel/fullstop/main/install.ps1 | iex
-```
-
-Or build it from source: `cargo install --git https://github.com/gabrieldonadel/fullstop && fullstop install`.
+To build it from source, run `cargo install --git https://github.com/gabrieldonadel/fullstop && fullstop install`.
 
 The installer downloads one binary to `~/.local/bin` (Windows: `%LOCALAPPDATA%\fullstop`) and runs `fullstop install`.
 
