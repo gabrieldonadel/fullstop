@@ -1,0 +1,21 @@
+name: scripts
+# Runs only when a commit changes an install script or this file.
+# One Linux job: a syntax check. The release workflow runs the scripts for real.
+on:
+  push:
+    branches: [main]
+    paths: ['install.sh', 'install.ps1', '.github/workflows/scripts.yml']
+  pull_request:
+    paths: ['install.sh', 'install.ps1', '.github/workflows/scripts.yml']
+jobs:
+  syntax:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - run: sh -n install.sh
+      - shell: pwsh
+        run: |
+          $errors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile("$PWD/install.ps1", [ref]$null, [ref]$errors)
+          if ($errors) { $errors; exit 1 }

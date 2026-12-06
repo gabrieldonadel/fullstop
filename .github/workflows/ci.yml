@@ -1,8 +1,12 @@
 name: ci
+# Runs only when a commit changes the Rust code or this file. A change of the
+# README or of other documents starts no job.
 on:
   push:
     branches: [main]
+    paths: ['src/**', 'Cargo.toml', 'Cargo.lock', '.github/workflows/ci.yml']
   pull_request:
+    paths: ['src/**', 'Cargo.toml', 'Cargo.lock', '.github/workflows/ci.yml']
 jobs:
   test:
     strategy:
