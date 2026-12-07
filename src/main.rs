@@ -160,11 +160,8 @@ fn gb(bytes: u64) -> String {
 // that launchd starts for an agent has no common name, so it needs its own text.
 const DEFAULT_ALSO_FREEZE: &str = "GradleDaemon,KotlinCompileDaemon";
 const SHELLS: [&str; 9] = ["sh", "bash", "zsh", "dash", "fish", "ksh", "pwsh", "powershell", "cmd"];
-// Muse runs as the `hatch` daemon, with `hatch-execd` spawning its shells.
-// targets() only follows shell or agent children, so both names are needed
-// for the freeze to reach those shells. `muse` covers a future binary or
-// wrapper named muse.
-const DEFAULT_AGENTS: &str = "claude,codex,gemini,cursor-agent,grok,opencode,muse,hatch,hatch-execd";
+// hatch-execd: starts the shells of Muse.
+const DEFAULT_AGENTS: &str = "claude,codex,gemini,cursor-agent,grok,opencode,hatch-execd";
 /// Runtimes that start an agent as a script: `node /usr/local/bin/gemini`.
 const RUNTIMES: [&str; 3] = ["node", "bun", "deno"];
 
@@ -1138,6 +1135,26 @@ mod tests {
         pids.sort();
         assert_eq!(pids, [11, 12, 15, 21, 22, 40, 41]);
         assert_eq!(targets(&procs, &agents, &[]).len(), 5);
+    }
+
+    #[test]
+    fn default_agents_reach_the_shells_of_each_agent() {
+        let agents = list(DEFAULT_AGENTS);
+        let procs = [
+            // Muse: the daemon is not an agent name. The process that starts the shells is.
+            proc(10, 1, "hatch", &[]),
+            proc(11, 10, "hatch-execd", &[]),
+            proc(12, 11, "sh", &["sh", "-c", "npm install"]),
+            proc(13, 12, "npm", &[]),
+            // A build tool with the name of that daemon, below a different agent: frozen with its children.
+            proc(20, 1, "claude", &[]),
+            proc(21, 20, "zsh", &[]),
+            proc(22, 21, "hatch", &["hatch", "run", "pytest"]),
+            proc(23, 22, "python", &[]),
+        ];
+        let mut pids = targets(&procs, &agents, &[]);
+        pids.sort();
+        assert_eq!(pids, [12, 13, 21, 22, 23]);
     }
 
     #[test]
