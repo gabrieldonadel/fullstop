@@ -107,6 +107,25 @@ fn tuft_sessions() -> std::path::PathBuf {
     crate::home().join(".config/tuft/sessions")
 }
 
+/// Muse has no PreToolUse hook file, so there is no hook to register.
+/// The daemon freezes its shells (see DEFAULT_AGENTS in main.rs), and the
+/// rule in ~/AGENTS.md tells Muse to run `fullstop status` when a command
+/// hangs, times out, or is blocked. Muse is detected by its instruction
+/// file, with SOUL.md as a fallback marker for a home that keeps Muse's
+/// files but has no AGENTS.md yet.
+fn install_muse(home: &Path, exe: &str) -> Result<String, String> {
+    if !home.join("AGENTS.md").exists() && !home.join("SOUL.md").exists() {
+        return Ok("not found, skipped".into());
+    }
+    add_rule(&home.join("AGENTS.md"), exe)?;
+    Ok("rule added to ~/AGENTS.md (no pre-tool hook: Muse has no hook file; daemon freeze + rule apply)".into())
+}
+
+fn uninstall_muse(home: &Path) -> Result<String, String> {
+    let removed = remove_rule(&home.join("AGENTS.md"))?;
+    Ok(if removed { "removed".into() } else { "nothing to remove".into() })
+}
+
 pub fn install(with_service: bool) -> Result<(), String> {
     let exe = env::current_exe().map_err(|e| format!("cannot find the fullstop binary: {e}"))?;
     let home = crate::home();
@@ -133,6 +152,7 @@ pub fn install(with_service: bool) -> Result<(), String> {
         });
         report(h.name, result);
     }
+    report("Muse", install_muse(&home, &path));
     let opencode = home.join(OPENCODE_DIR);
     if opencode.is_dir() {
         let plugin = OPENCODE_PLUGIN.replace("spawnSync(\"fullstop\"", &format!("spawnSync({}", json!(path)));
@@ -197,6 +217,7 @@ pub fn uninstall() {
         Ok(if removed || rule { "removed" } else { "nothing to remove" }.to_string())
     });
     report("OpenCode", result);
+    report("Muse", uninstall_muse(&home));
     if let Ok(sessions) = fs::read_dir(tuft_sessions()) {
         let removed = sessions
             .flatten()
@@ -486,6 +507,39 @@ mod tests {
         assert_eq!(fs::read_to_string(&rules).unwrap().matches("/bin/fullstop status").count(), 1);
         assert_eq!(remove_rule(&rules), Ok(true));
         assert_eq!(fs::read_to_string(&rules).unwrap(), "# Mine\n");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn muse_rule_round_trip() {
+        let dir = env::temp_dir().join(format!("fullstop-muse-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        // No Muse marker: nothing happens and no file is created.
+        assert_eq!(install_muse(&dir, "/bin/fullstop").unwrap(), "not found, skipped");
+        assert!(!dir.join("AGENTS.md").exists());
+
+        // SOUL.md marks a Muse home; install creates AGENTS.md with only the rule.
+        write(&dir.join("SOUL.md"), "# Muse\n").unwrap();
+        let state = install_muse(&dir, "/bin/fullstop").unwrap();
+        assert!(state.contains("rule added to ~/AGENTS.md"), "{state}");
+        assert!(state.contains("no pre-tool hook"), "{state}");
+        let text = fs::read_to_string(dir.join("AGENTS.md")).unwrap();
+        assert!(text.contains("/bin/fullstop status"));
+        // Installing again adds no second rule.
+        install_muse(&dir, "/bin/fullstop").unwrap();
+        assert_eq!(fs::read_to_string(dir.join("AGENTS.md")).unwrap().matches(RULE_START).count(), 1);
+
+        // Uninstall removes the file install created.
+        assert_eq!(uninstall_muse(&dir).unwrap(), "removed");
+        assert!(!dir.join("AGENTS.md").exists());
+        assert_eq!(uninstall_muse(&dir).unwrap(), "nothing to remove");
+
+        // A pre-existing AGENTS.md keeps its own content after uninstall.
+        write(&dir.join("AGENTS.md"), "# Mine\n").unwrap();
+        install_muse(&dir, "/bin/fullstop").unwrap();
+        assert_eq!(uninstall_muse(&dir).unwrap(), "removed");
+        assert_eq!(fs::read_to_string(dir.join("AGENTS.md")).unwrap(), "# Mine\n");
         fs::remove_dir_all(dir).unwrap();
     }
 }

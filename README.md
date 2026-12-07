@@ -6,7 +6,7 @@
 
 <p align="center">Never get your agents stuck because of a full hard drive.</p>
 
-`fullstop` is a disk space guard for AI coding agents such as Claude Code, Codex CLI, Gemini CLI, Cursor, Grok Build and OpenCode. It stops a headless agent machine before its disk is full, on Linux, macOS and Windows.
+`fullstop` is a disk space guard for AI coding agents such as Claude Code, Codex CLI, Gemini CLI, Cursor, Grok Build, OpenCode and Muse. It stops a headless agent machine before its disk is full, on Linux, macOS and Windows.
 
 `fullstop` has two limits:
 
@@ -77,7 +77,7 @@ The installer downloads one binary to `~/.local/bin` (Windows: `%LOCALAPPDATA%\f
 `fullstop install` does the full setup. It is safe to run again.
 
 - It starts the daemon as a service: systemd on Linux, launchd on macOS, Task Scheduler on Windows.
-- It registers the hook in each agent harness that it finds: Claude Code, Codex CLI, Gemini CLI, Grok Build, Cursor, OpenCode.
+- It registers the hook in each agent harness that it finds: Claude Code, Codex CLI, Gemini CLI, Grok Build, Cursor, OpenCode. For Muse it adds the rule to `~/AGENTS.md` instead: Muse has no pre-tool hook file, so there is no hook to register.
 - It adds the fullstop rule to the instruction file of each harness.
 - It keeps your other settings and writes a `.fullstop-bak` copy of each settings file that it changes.
 
@@ -113,7 +113,7 @@ A change applies immediately. No restart is necessary.
 | `resume-gb` | `min-free-gb` + 2 | Resume at this free space. |
 | `interval-secs` | `5` | Poll interval of the daemon. |
 | `path` | home directory | A path on the disk to guard. |
-| `agents` | `claude,codex,gemini,cursor-agent,grok,opencode` | Agent process names. |
+| `agents` | `claude,codex,gemini,cursor-agent,grok,opencode,muse,hatch,hatch-execd` | Agent process names. |
 | `also-freeze` | `GradleDaemon,KotlinCompileDaemon` | Texts that mark build daemons. A process with an argument that ends with one of them is frozen too. |
 | `background-key-agents` | `claude` | Agents that get the Ctrl+B key through their terminal when their command is frozen. |
 | `auto-update` | `on` | The daemon installs new releases. |
@@ -206,9 +206,11 @@ The hook is the same command for each harness. It reads the tool call as JSON on
 
 **OpenCode**: copy `contrib/opencode-fullstop.js` to `~/.config/opencode/plugins/`.
 
+**Muse**: there is no hook to register. Muse has no pre-tool hook file. The daemon still freezes Muse's shells (Muse runs as the `hatch` daemon, with `hatch-execd` spawning its shells), and the rule in `~/AGENTS.md` tells Muse to run `fullstop status` when a command hangs, times out, or is blocked. New-command blocking therefore relies on the daemon and on that rule, not on a hook: a command that starts while the disk is low is not blocked up front, but a running command is frozen below the freeze limit and resumes when space is free.
+
 ### 3. Add the rule to the instruction file
 
-Add this to `AGENTS.md`, `CLAUDE.md`, and `GEMINI.md`. It covers a command that is frozen while the agent waits for it.
+Add this to `AGENTS.md`, `CLAUDE.md`, and `GEMINI.md`. It covers a command that is frozen while the agent waits for it. For Muse, `fullstop install` adds it to `~/AGENTS.md`.
 
 ```md
 If a command hangs, times out, or is blocked by fullstop, run `fullstop status`.
@@ -224,6 +226,7 @@ If it reports LOW DISK, delete the suggested paths, then try the command again.
 | Freeze and resume, Windows | Tested in CI: the test checks only that Windows accepts the calls. |
 | Hook with Claude Code input | Tested by hand with sample JSON. |
 | Hook in Codex, Gemini, Grok Build, Cursor | From the documentation only. Not run in a live harness. |
+| Muse (daemon freeze + `~/AGENTS.md` rule) | Daemon freeze covers the `hatch` / `hatch-execd` process tree; rule add/remove is covered by a unit test. No pre-tool hook: Muse has no hook file, so new-command blocking does not apply. |
 | Background key | Tested by hand with the real daemon: tmux and GNU screen on macOS; Zellij 0.46, WezTerm (GUI and mux server) and kitty 0.51 on Linux. |
 | OpenCode plugin | Not tested. It uses the V1 plugin API. |
 | `install`, `uninstall` and `config` | Tested on macOS against a fake home directory. |

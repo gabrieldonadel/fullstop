@@ -28,6 +28,8 @@ The installer downloads one binary and runs `fullstop install`. That command:
 - adds a short rule to the instruction file of each harness,
 - writes a `.fullstop-bak` copy of each settings file that it changes.
 
+Muse has no pre-tool hook file, so `fullstop install` registers no hook for it. It still starts the daemon, which freezes Muse's shells, and adds the rule to `~/AGENTS.md`.
+
 ## 2. Check the result
 
 Read the installer output. Each line shows one part: `daemon`, then one line for each harness.
@@ -45,8 +47,8 @@ The output must start with `fullstop: OK` or `fullstop: LOW DISK`.
 
 ## 3. Tell the user
 
-- Agents that are running must be restarted to load the hook. This includes the agent that runs this skill.
-- Codex CLI users must run `/hooks` one time and approve the fullstop hook.
+- Agents that are running must be restarted to load the hook. This includes the agent that runs this skill. Muse reads `~/AGENTS.md` and needs no restart for the rule, and it has no hook to load.
+- Codex CLI users must run `/hooks` one time and approve the fullstop hook. There is no equivalent step for Muse.
 - By default, new commands are blocked below 10 GB free, and running commands are frozen below 3 GB free. `fullstop config min-free-gb 5` moves the two limits. Do not change them unless the user asks.
 - `fullstop uninstall` removes everything.
 

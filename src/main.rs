@@ -160,7 +160,11 @@ fn gb(bytes: u64) -> String {
 // that launchd starts for an agent has no common name, so it needs its own text.
 const DEFAULT_ALSO_FREEZE: &str = "GradleDaemon,KotlinCompileDaemon";
 const SHELLS: [&str; 9] = ["sh", "bash", "zsh", "dash", "fish", "ksh", "pwsh", "powershell", "cmd"];
-const DEFAULT_AGENTS: &str = "claude,codex,gemini,cursor-agent,grok,opencode";
+// Muse runs as the `hatch` daemon, with `hatch-execd` spawning its shells.
+// targets() only follows shell or agent children, so both names are needed
+// for the freeze to reach those shells. `muse` covers a future binary or
+// wrapper named muse.
+const DEFAULT_AGENTS: &str = "claude,codex,gemini,cursor-agent,grok,opencode,muse,hatch,hatch-execd";
 /// Runtimes that start an agent as a script: `node /usr/local/bin/gemini`.
 const RUNTIMES: [&str; 3] = ["node", "bun", "deno"];
 
