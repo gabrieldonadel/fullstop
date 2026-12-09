@@ -76,12 +76,12 @@ The installer downloads one binary to `~/.local/bin` (Windows: `%LOCALAPPDATA%\f
 
 `fullstop install` does the full setup. It is safe to run again.
 
-- It starts the daemon as a service: systemd on Linux, launchd on macOS, Task Scheduler on Windows. When there is no service manager, it starts `fullstop watch` detached instead and checks that it stays running. A detached daemon does not start again at login.
+- It starts the daemon as a service: systemd on Linux, launchd on macOS, Task Scheduler on Windows. When the service does not start, for example with no service manager, it starts `fullstop watch` detached instead and checks that it stays running. A detached daemon does not start again at login; its log is `fullstop.log` next to the binary.
 - It registers the hook in each agent harness that it finds: Claude Code, Codex CLI, Gemini CLI, Grok Build, Cursor, OpenCode.
 - It adds the fullstop rule to the instruction file of each harness.
-- It keeps your other settings, writes each settings file atomically so a failed write cannot leave a truncated file, and writes a `.fullstop-bak` copy of each settings file that it changes.
+- It keeps your other settings and writes a `.fullstop-bak` copy of each settings file that it changes. A write on a full disk cannot leave a truncated file, and a settings file that is a symbolic link stays a link.
 
-Use `fullstop install --no-service` to skip the service and start the daemon detached instead. A detached daemon does not start again at login; its log is `fullstop.log` next to the binary.
+Use `fullstop install --no-service` when you run the daemon with your own process manager. It registers the hooks and the rules and starts no daemon: start `fullstop watch` yourself.
 
 ## Commands
 

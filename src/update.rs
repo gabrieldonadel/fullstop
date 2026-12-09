@@ -118,7 +118,15 @@ pub fn restart(exe: &Path, service: bool) -> std::io::Error {
             std::thread::sleep(std::time::Duration::from_secs(20));
             return std::io::Error::other("Task Scheduler did not replace the daemon");
         }
-        match Command::new(exe).arg("watch").spawn() {
+        // A daemon that install started detached has no console. A console
+        // program that such a process starts gets a new console window, so
+        // the new daemon must be detached too. A daemon in a terminal stays there.
+        let mut command = Command::new(exe);
+        command.arg("watch");
+        if !crate::freeze::has_console() {
+            command.creation_flags(crate::freeze::DETACHED_PROCESS);
+        }
+        match command.spawn() {
             Ok(_) => std::process::exit(0),
             Err(e) => e,
         }

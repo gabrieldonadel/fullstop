@@ -130,10 +130,16 @@ pub fn install(with_service: bool) -> Result<(), String> {
     if with_service {
         match install_service(&exe, &home) {
             Ok(()) => report("daemon", Ok("started, and it starts again at login".into())),
-            Err(error) => report("daemon", ensure_daemon(&exe, Some(&error))),
+            Err(error) => report("daemon", ensure_daemon(&exe, &error)),
         }
     } else {
-        report("daemon", ensure_daemon(&exe, None));
+        // --no-service: the user runs the daemon with their own process manager.
+        // A daemon that install starts here would be a second one.
+        let state = match crate::running_daemon() {
+            Some(pid) => format!("not started by install (--no-service); one runs already (pid {pid})"),
+            None => format!("not started (--no-service). Start it yourself: `{} watch`", exe.display()),
+        };
+        report("daemon", Ok(state));
     }
     for h in harnesses(&hook) {
         let dir = home.join(h.dir);
@@ -263,24 +269,66 @@ fn write(path: &Path, content: &str) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
     }
+    // A settings file is possibly a symbolic link into a dotfiles repository.
+    // Write the file that the link names, so that the link stays.
+    let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let failed = |e: std::io::Error| format!("cannot write {}: {e}", path.display());
     // A write that fails halfway must not leave a truncated file: write a
     // temporary file in the same directory and rename it into place.
-    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into());
-    let temp = path.with_file_name(format!(".{name}.fullstop-tmp-{}", std::process::id()));
-    let result = fs::write(&temp, content).and_then(|()| {
-        // Keep the permissions of the file that is replaced: a settings file
-        // that was private stays private.
-        #[cfg(unix)]
-        if let Ok(meta) = fs::metadata(path) {
-            let _ = fs::set_permissions(&temp, meta.permissions());
-        }
-        fs::rename(&temp, path)
-    });
-    if let Err(e) = result {
-        let _ = fs::remove_file(&temp);
-        return Err(format!("cannot write {}: {e}", path.display()));
+    let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into());
+    let prefix = format!(".{name}.fullstop-tmp-");
+    let temp = target.with_file_name(format!("{prefix}{}", std::process::id()));
+    remove_old_temps(&target, &prefix);
+    let replaced = write_temp(&temp, content, &target).and_then(|()| fs::rename(&temp, &target));
+    let Err(error) = replaced else { return Ok(()) };
+    let _ = fs::remove_file(&temp);
+    // A full disk is the failure that the temporary file is for: stop, the file is intact.
+    if matches!(error.kind(), std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded) {
+        return Err(failed(error));
     }
+    // Other failures are about the directory, not the file: a directory that
+    // is read-only, or a file that is a mount point of its own (a rename onto
+    // it fails). Write the file in place, as before.
+    fs::write(&target, content).map_err(failed)
+}
+
+/// Writes the temporary file with the permissions of the file that it replaces.
+fn write_temp(temp: &Path, content: &str, target: &Path) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    // Private from the start: the file has the full content before it gets
+    // the permissions of the target.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(temp)?;
+    file.write_all(content.as_bytes())?;
+    // A settings file that was private stays private. A new file gets the
+    // usual permissions of a new file.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let permissions = fs::metadata(target).map_or_else(|_| fs::Permissions::from_mode(0o644), |meta| meta.permissions());
+        file.set_permissions(permissions)?;
+    }
+    #[cfg(not(unix))]
+    let _ = target;
     Ok(())
+}
+
+/// Removes the temporary files that a write left when its process was ended.
+/// Only old ones: a new one is possibly the file of a write that runs now.
+fn remove_old_temps(target: &Path, prefix: &str) {
+    let Some(entries) = target.parent().and_then(|dir| fs::read_dir(dir).ok()) else { return };
+    for entry in entries.flatten() {
+        let old = entry.metadata().and_then(|m| m.modified()).is_ok_and(|time| time.elapsed().is_ok_and(|age| age.as_secs() > 60));
+        if old && entry.file_name().to_string_lossy().starts_with(prefix) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// The error for a rule that install could not add, with the rule itself so
@@ -289,38 +337,33 @@ fn rule_error(file: &Path, exe: &str, error: String) -> String {
     format!("{error}\nAdd this to {} by hand:\n{}", file.display(), rule(exe))
 }
 
-/// Starts the daemon when there is no service manager, or finds the one that
-/// already runs. `service_error` is the reason the service did not start, when
-/// install tried one. Returns the line for the install report.
-fn ensure_daemon(exe: &Path, service_error: Option<&str>) -> Result<String, String> {
+/// The service did not start: finds the daemon that already runs, or starts
+/// one detached. `service_error` is the reason the service did not start.
+/// Returns the line for the install report.
+fn ensure_daemon(exe: &Path, service_error: &str) -> Result<String, String> {
     if let Some(pid) = crate::running_daemon() {
-        return Ok(match service_error {
-            Some(_) => format!("already running (pid {pid}); the service did not start"),
-            None => format!("already running (pid {pid})"),
-        });
+        return Ok(format!("already running (pid {pid}). The service did not start: {service_error}"));
     }
-    let pid = spawn_detached(exe).map_err(|spawn| match service_error {
-        Some(error) => format!("{error}. The daemon could not be started by hand either: {spawn}"),
-        None => format!("could not start the daemon: {spawn}. Start it by hand: `{}` watch", exe.display()),
-    })?;
-    // The spawn returned, but the daemon may have died at once: only report
-    // success when it is actually there.
-    for _ in 0..10 {
-        if crate::running_daemon().is_some_and(|running| running == pid) {
-            return Ok(format!("started detached (pid {pid}); it does not start again at login"));
-        }
-        std::thread::sleep(std::time::Duration::from_millis(200));
+    let by_hand = format!("Start it by hand: `{} watch`", exe.display());
+    let mut child = spawn_detached(exe)
+        .map_err(|spawn| format!("{service_error}. The daemon did not start detached either: {spawn}. {by_hand}"))?;
+    let pid = child.id();
+    // The spawn returned, but the daemon may end at once: give it a moment,
+    // then ask the OS if the child is still there.
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    match child.try_wait() {
+        Ok(None) => Ok(format!(
+            "started detached (pid {pid}). It does not start again at login, because the service did not start: {service_error}"
+        )),
+        Ok(Some(status)) => Err(format!("{service_error}. The daemon started detached (pid {pid}) but ended at once ({status}). {by_hand}")),
+        Err(e) => Err(format!("{service_error}. The daemon started detached (pid {pid}), but its state is not known: {e}")),
     }
-    Err(match service_error {
-        Some(error) => format!("{error}. The daemon was started (pid {pid}) but did not stay running"),
-        None => format!("the daemon was started (pid {pid}) but did not stay running"),
-    })
 }
 
 /// Starts `fullstop watch` detached from this process, so that it keeps
 /// running after the installer ends. Its log goes to fullstop.log next to the
 /// binary, which `fullstop uninstall` removes.
-fn spawn_detached(exe: &Path) -> Result<u32, String> {
+fn spawn_detached(exe: &Path) -> Result<std::process::Child, String> {
     use std::process::Stdio;
     let log = exe.with_file_name("fullstop.log");
     let (out, err) = match fs::OpenOptions::new().create(true).append(true).open(&log) {
@@ -332,18 +375,19 @@ fn spawn_detached(exe: &Path) -> Result<u32, String> {
     };
     let mut command = Command::new(exe);
     command.arg("watch").stdin(Stdio::null()).stdout(out).stderr(err);
+    // Not the directory of the installer: the daemon would keep it in use.
+    let home = crate::home();
+    if home.is_dir() {
+        command.current_dir(home);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
         // A new session, so the daemon survives the end of the installer and
-        // has no controlling terminal. When this process is already a group
-        // leader, setsid fails: the daemon still starts, and the check after
-        // the spawn shows whether it stays running.
+        // has no controlling terminal.
         unsafe {
             command.pre_exec(|| {
-                if libc::getpid() != libc::getpgrp() {
-                    libc::setsid();
-                }
+                libc::setsid();
                 Ok(())
             });
         }
@@ -351,10 +395,10 @@ fn spawn_detached(exe: &Path) -> Result<u32, String> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        command.creation_flags(0x0800_0000 | 0x0000_0008); // CREATE_NO_WINDOW | DETACHED_PROCESS
+        // No console. `update::restart` keeps it that way when the daemon restarts.
+        command.creation_flags(crate::freeze::DETACHED_PROCESS);
     }
-    let child = command.spawn().map_err(|e| format!("cannot start {} watch: {e}", exe.display()))?;
-    Ok(child.id())
+    command.spawn().map_err(|e| format!("cannot start {} watch: {e}", exe.display()))
 }
 
 /// Returns true when the file was there.
@@ -468,7 +512,6 @@ const UNIT: &str = ".config/systemd/user/fullstop.service";
 
 fn install_service(exe: &Path, home: &Path) -> Result<(), String> {
     let exe = exe.display().to_string();
-    let manual = |e: String| format!("{e}. Start it by hand: `{exe} watch`");
     if cfg!(target_os = "macos") {
         let plist = home.join(PLIST);
         let xml = |s: String| s.replace('&', "&amp;").replace('<', "&lt;");
@@ -491,7 +534,7 @@ fn install_service(exe: &Path, home: &Path) -> Result<(), String> {
         )?;
         let plist = plist.display().to_string();
         let _ = run("launchctl", &["unload", &plist]); // not loaded on the first install
-        run("launchctl", &["load", "-w", &plist]).map_err(manual)
+        run("launchctl", &["load", "-w", &plist])
     } else if cfg!(windows) {
         // The task comes from XML, because the plain `schtasks /Create` options give
         // a task that stops after 72 hours and that does not run on battery power.
@@ -529,7 +572,6 @@ fn install_service(exe: &Path, home: &Path) -> Result<(), String> {
         created
             .or_else(|_| run("schtasks", &["/Create", "/F", "/TN", "fullstop", "/SC", "ONLOGON", "/TR", &action]))
             .and_then(|()| run("schtasks", &["/Run", "/TN", "fullstop"]))
-            .map_err(manual)
     } else {
         let unit = format!(
             "[Unit]\nDescription=fullstop\n\n[Service]\nExecStart=\"{exe}\" watch\nExecStopPost=\"{exe}\" resume\n\
@@ -539,7 +581,7 @@ fn install_service(exe: &Path, home: &Path) -> Result<(), String> {
         run("systemctl", &["--user", "daemon-reload"])
             .and_then(|()| run("systemctl", &["--user", "enable", "fullstop"]))
             .and_then(|()| run("systemctl", &["--user", "restart", "fullstop"]))
-            .map_err(manual)?;
+            ?;
         // Headless machines: keep the user service alive with no login session.
         let _ = run("loginctl", &["enable-linger"]);
         Ok(())
@@ -632,6 +674,32 @@ mod tests {
         }
         // No temporary file is left behind.
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_keeps_a_symbolic_link_and_falls_back_to_a_write_in_place() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = env::temp_dir().join(format!("fullstop-link-{}", std::process::id()));
+        let real = dir.join("dotfiles/settings.json");
+        let link = dir.join("home/settings.json");
+        write(&real, "old\n").unwrap();
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        write(&link, "new\n").unwrap();
+        assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "the link must stay a link");
+        assert_eq!(fs::read_to_string(&real).unwrap(), "new\n");
+
+        // A directory that is read-only has no room for the temporary file:
+        // the file itself is still writable, so the write goes in place.
+        let locked = real.parent().unwrap();
+        fs::set_permissions(locked, fs::Permissions::from_mode(0o555)).unwrap();
+        let result = write(&real, "in place\n");
+        fs::set_permissions(locked, fs::Permissions::from_mode(0o755)).unwrap();
+        result.unwrap();
+        assert_eq!(fs::read_to_string(&real).unwrap(), "in place\n");
         fs::remove_dir_all(dir).unwrap();
     }
 

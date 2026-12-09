@@ -23,17 +23,17 @@ irm https://raw.githubusercontent.com/gabrieldonadel/fullstop/main/install.ps1 |
 
 The installer downloads one binary and runs `fullstop install`. That command:
 
-- starts the daemon as a user service (systemd, launchd, or Task Scheduler). When there is no service manager, it starts `fullstop watch` detached instead and checks that it stays running; a detached daemon does not start again at login,
+- starts the daemon as a user service (systemd, launchd, or Task Scheduler). When the service does not start, it starts `fullstop watch` detached instead and checks that it stays running; a detached daemon does not start again at login,
 - registers a pre-tool hook in each agent harness that it finds,
 - adds a short rule to the instruction file of each harness,
-- writes settings files atomically, so a failed write cannot leave a truncated file, and keeps a `.fullstop-bak` copy of each settings file that it changes.
+- keeps a `.fullstop-bak` copy of each settings file that it changes. A write on a full disk cannot leave a truncated file.
 
 ## 2. Check the result
 
 Read the installer output. Each line shows one part: `daemon`, then one line for each harness.
 
 - If a line shows `FAILED`, show that line to the user and stop.
-- If the `daemon` line says the daemon started detached, it does not start again at login. Tell the user to start `fullstop watch` again after a reboot, or to set up a service for it.
+- If the `daemon` line says the daemon started detached, it does not start again at login. The line also gives the reason that the service did not start: show it to the user, and tell them to run `fullstop install` again after a reboot, or to set up a service for `fullstop watch`.
 - If a rule line shows `FAILED`, the output includes the rule itself. Show it to the user so they can add it by hand.
 
 Then run the binary that the installer printed, with `status`:
@@ -42,7 +42,7 @@ Then run the binary that the installer printed, with `status`:
 ~/.local/bin/fullstop status
 ```
 
-The output must start with `fullstop: OK` or `fullstop: LOW DISK`, and the next line must say `daemon: running (pid N)`. If it says `daemon: not running`, the disk is not guarded: tell the user to start `fullstop watch`.
+The output must start with `fullstop: OK` or `fullstop: LOW DISK`, and it must have a line `daemon: running (pid N)`. If that line says `daemon: not running`, the disk is not guarded: run `fullstop install` again and show the `daemon` line to the user.
 
 ## 3. Tell the user
 
