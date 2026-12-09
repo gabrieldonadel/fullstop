@@ -31,19 +31,32 @@ const GROK_HOOK_FILE: &str = "hooks/fullstop.json"; // fullstop owns this file
 struct Harness {
     name: &'static str,
     dir: &'static str,
-    hook_file: &'static str,
-    event: &'static str,
-    entry: Value,
+    /// Paths in the home directory. The harness is present when one of them is there.
+    markers: Vec<&'static str>,
+    /// None: the harness has no pre-tool hook file. It gets the rule only, and the daemon freeze.
+    hook: Option<Hook>,
     rules: Option<&'static str>,
 }
 
-fn harnesses(hook: &str) -> [Harness; 5] {
+struct Hook {
+    file: &'static str,
+    event: &'static str,
+    entry: Value,
+}
+
+fn harnesses(hook: &str) -> [Harness; 6] {
     let nested = |matcher: &str, extra: Value| {
         let mut command = json!({"type": "command", "command": hook});
         command.as_object_mut().unwrap().extend(extra.as_object().cloned().unwrap_or_default());
         json!({"matcher": matcher, "hooks": [command]})
     };
-    let harness = |name, dir, hook_file, event, entry, rules| Harness { name, dir, hook_file, event, entry, rules };
+    let harness = |name, dir, file, event, entry, rules| Harness {
+        name,
+        dir,
+        markers: vec![dir],
+        hook: Some(Hook { file, event, entry }),
+        rules,
+    };
     [
         harness(CLAUDE_CODE, ".claude", "settings.json", "PreToolUse", nested("*", json!({})), Some("CLAUDE.md")),
         harness("Codex CLI", ".codex", "hooks.json", "PreToolUse", nested("*", json!({})), Some("AGENTS.md")),
@@ -57,6 +70,8 @@ fn harnesses(hook: &str) -> [Harness; 5] {
         ),
         harness("Grok Build", ".grok", GROK_HOOK_FILE, "PreToolUse", nested("Bash", json!({"timeout": 15})), None),
         harness("Cursor", ".cursor", "hooks.json", "preToolUse", json!({"command": hook, "matcher": "Shell"}), None),
+        // Muse: no pre-tool hook file. Its instruction file is ~/AGENTS.md, and SOUL.md is one of its files.
+        Harness { name: "~/AGENTS.md", dir: "", markers: vec!["AGENTS.md", "SOUL.md"], hook: None, rules: Some("AGENTS.md") },
     ]
 }
 
@@ -117,20 +132,27 @@ pub fn install(with_service: bool) -> Result<(), String> {
     }
     for h in harnesses(&hook) {
         let dir = home.join(h.dir);
-        if !dir.is_dir() {
+        if !h.markers.iter().any(|marker| home.join(marker).exists()) {
             println!("  {}: not found, skipped", h.name);
             continue;
         }
-        let result = add_hook(&dir.join(h.hook_file), h.event, h.entry.clone()).and_then(|state| {
-            let mut state = state;
-            if h.name == CLAUDE_CODE && add_hook(&dir.join(h.hook_file), AFTER_EVENT, h.entry)? == "hook registered" {
-                state = "hook registered";
+        let result = (|| {
+            let mut state = "";
+            if let Some(hook) = h.hook {
+                let file = dir.join(hook.file);
+                state = add_hook(&file, hook.event, hook.entry.clone())?;
+                if h.name == CLAUDE_CODE && add_hook(&file, AFTER_EVENT, hook.entry)? == "hook registered" {
+                    state = "hook registered";
+                }
             }
             if let Some(rules) = h.rules {
-                add_rule(&dir.join(rules), &path)?;
+                let added = add_rule(&dir.join(rules), &path)?;
+                if state.is_empty() {
+                    state = if added { "rule added" } else { "rule already there" };
+                }
             }
             Ok(state.to_string())
-        });
+        })();
         report(h.name, result);
     }
     let opencode = home.join(OPENCODE_DIR);
@@ -138,7 +160,7 @@ pub fn install(with_service: bool) -> Result<(), String> {
         let plugin = OPENCODE_PLUGIN.replace("spawnSync(\"fullstop\"", &format!("spawnSync({}", json!(path)));
         let result = write(&opencode.join("plugins/fullstop.js"), &plugin)
             .and_then(|()| add_rule(&opencode.join("AGENTS.md"), &path))
-            .map(|()| "plugin installed (not tested with a live OpenCode)".into());
+            .map(|_| "plugin installed (not tested with a live OpenCode)".into());
         report("OpenCode", result);
     } else {
         println!("  OpenCode: not found, skipped");
@@ -178,12 +200,14 @@ pub fn uninstall() {
     }
     for h in harnesses("") {
         let dir = home.join(h.dir);
-        let file = dir.join(h.hook_file);
-        let hook = if h.hook_file == GROK_HOOK_FILE {
-            remove_file(&file)
-        } else {
-            let after = if h.name == CLAUDE_CODE { remove_hook(&file, AFTER_EVENT) } else { Ok(false) };
-            after.and_then(|after| remove_hook(&file, h.event).map(|before| before || after))
+        let hook = match &h.hook {
+            None => Ok(false),
+            Some(hook) if hook.file == GROK_HOOK_FILE => remove_file(&dir.join(hook.file)),
+            Some(hook) => {
+                let file = dir.join(hook.file);
+                let after = if h.name == CLAUDE_CODE { remove_hook(&file, AFTER_EVENT) } else { Ok(false) };
+                after.and_then(|after| remove_hook(&file, hook.event).map(|before| before || after))
+            }
         };
         let result = hook.and_then(|removed| {
             let rule = h.rules.map_or(Ok(false), |rules| remove_rule(&dir.join(rules)))?;
@@ -302,15 +326,16 @@ fn remove_hook(path: &Path, event: &str) -> Result<bool, String> {
     Ok(true)
 }
 
-fn add_rule(path: &Path, exe: &str) -> Result<(), String> {
+/// Returns true when it changed the file.
+fn add_rule(path: &Path, exe: &str) -> Result<bool, String> {
     let text = fs::read_to_string(path).unwrap_or_default();
     let rule = rule(exe);
     if text.contains(&rule) {
-        return Ok(());
+        return Ok(false);
     }
     let text = without_rule(&text).unwrap_or(text); // replace the rule of an older version
     let blank_line = if text.is_empty() { "" } else { "\n" };
-    write(path, &format!("{text}{blank_line}{rule}"))
+    write(path, &format!("{text}{blank_line}{rule}")).map(|()| true)
 }
 
 /// The text with the fullstop rule removed. None when the text has no rule.
@@ -479,8 +504,8 @@ mod tests {
         write(&rules, "# Mine\n").unwrap();
         // A rule of an older version is replaced, not added a second time.
         write(&rules, &format!("# Mine\n\n{RULE_START}\nOld text, {RULE_END}")).unwrap();
-        add_rule(&rules, "/bin/fullstop").unwrap();
-        add_rule(&rules, "/bin/fullstop").unwrap();
+        assert_eq!(add_rule(&rules, "/bin/fullstop"), Ok(true));
+        assert_eq!(add_rule(&rules, "/bin/fullstop"), Ok(false));
         assert_eq!(fs::read_to_string(&rules).unwrap().matches(RULE_START).count(), 1);
         assert!(!fs::read_to_string(&rules).unwrap().contains("Old text"));
         assert_eq!(fs::read_to_string(&rules).unwrap().matches("/bin/fullstop status").count(), 1);

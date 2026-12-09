@@ -6,7 +6,7 @@
 
 <p align="center">Never get your agents stuck because of a full hard drive.</p>
 
-`fullstop` is a disk space guard for AI coding agents such as Claude Code, Codex CLI, Gemini CLI, Cursor, Grok Build and OpenCode. It stops a headless agent machine before its disk is full, on Linux, macOS and Windows.
+`fullstop` is a disk space guard for AI coding agents such as Claude Code, Codex CLI, Gemini CLI, Cursor, Grok Build, OpenCode and Muse. It stops a headless agent machine before its disk is full, on Linux, macOS and Windows.
 
 `fullstop` has two limits:
 
@@ -113,7 +113,7 @@ A change applies immediately. No restart is necessary.
 | `resume-gb` | `min-free-gb` + 2 | Resume at this free space. |
 | `interval-secs` | `5` | Poll interval of the daemon. |
 | `path` | home directory | A path on the disk to guard. |
-| `agents` | `claude,codex,gemini,cursor-agent,grok,opencode` | Agent process names. |
+| `agents` | `claude,codex,gemini,cursor-agent,grok,opencode,hatch-execd` | Agent process names. |
 | `also-freeze` | `GradleDaemon,KotlinCompileDaemon` | Texts that mark build daemons. A process with an argument that ends with one of them is frozen too. |
 | `background-key-agents` | `claude` | Agents that get the Ctrl+B key through their terminal when their command is frozen. |
 | `auto-update` | `on` | The daemon installs new releases. |
@@ -206,6 +206,8 @@ The hook is the same command for each harness. It reads the tool call as JSON on
 
 **OpenCode**: copy `contrib/opencode-fullstop.js` to `~/.config/opencode/plugins/`.
 
+**Muse**: no hook. Muse has no pre-tool hook file, so new commands are not blocked. The daemon freeze and the rule in `~/AGENTS.md` apply.
+
 ### 3. Add the rule to the instruction file
 
 Add this to `AGENTS.md`, `CLAUDE.md`, and `GEMINI.md`. It covers a command that is frozen while the agent waits for it.
@@ -224,6 +226,7 @@ If it reports LOW DISK, delete the suggested paths, then try the command again.
 | Freeze and resume, Windows | Tested in CI: the test checks only that Windows accepts the calls. |
 | Hook with Claude Code input | Tested by hand with sample JSON. |
 | Hook in Codex, Gemini, Grok Build, Cursor | From the documentation only. Not run in a live harness. |
+| Muse | Process tree and rule: unit tests only. Not run with a live Muse. |
 | Background key | Tested by hand with the real daemon: tmux and GNU screen on macOS; Zellij 0.46, WezTerm (GUI and mux server) and kitty 0.51 on Linux. |
 | OpenCode plugin | Not tested. It uses the V1 plugin API. |
 | `install`, `uninstall` and `config` | Tested on macOS against a fake home directory. |
