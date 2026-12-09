@@ -88,10 +88,12 @@ Use `fullstop install --no-service` when you run the daemon with your own proces
 A detached daemon does not survive a reboot. To keep it running, check every few minutes whether it runs and start it when it does not. For example, this cron entry checks every 5 minutes:
 
 ```sh
-*/5 * * * * pgrep -f 'fullstop wat[ch]' >/dev/null 2>&1 || nohup "$HOME/.local/bin/fullstop" watch >> "$HOME/.local/bin/fullstop.log" 2>&1 &
+*/5 * * * * pgrep -u "$(id -u)" -f '[f]ullstop watch' >/dev/null 2>&1 || nohup "$HOME/.local/bin/fullstop" watch >> "$HOME/.local/bin/fullstop.log" 2>&1 &
 ```
 
-On macOS, a launchd agent does the same; on Windows, a scheduled task. A check every 5 minutes costs one `pgrep` per check and does nothing while the daemon runs.
+The `-u` counts only this user's daemons, and the `[f]` keeps the pattern from matching the cron line itself. A check every 5 minutes costs one `pgrep` per check and does nothing while the daemon runs.
+
+Remove the entry before uninstalling (`crontab -e`, delete the line): uninstall keeps the binary, so the entry would restart a daemon with no hooks or rules, which still freezes commands on a low disk.
 
 ## Commands
 
