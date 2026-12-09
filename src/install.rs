@@ -128,7 +128,12 @@ pub fn install(with_service: bool) -> Result<(), String> {
     let (path, hook) = hook_command()?;
 
     if with_service {
-        report("daemon", install_service(&exe, &home).map(|()| "started, and it starts again at login".into()));
+        match install_service(&exe, &home) {
+            Ok(()) => report("daemon", Ok("started, and it starts again at login".into())),
+            Err(error) => report("daemon", ensure_daemon(&exe, Some(&error))),
+        }
+    } else {
+        report("daemon", ensure_daemon(&exe, None));
     }
     for h in harnesses(&hook) {
         let dir = home.join(h.dir);
@@ -146,7 +151,8 @@ pub fn install(with_service: bool) -> Result<(), String> {
                 }
             }
             if let Some(rules) = h.rules {
-                let added = add_rule(&dir.join(rules), &path)?;
+                let file = dir.join(rules);
+                let added = add_rule(&file, &path).map_err(|e| rule_error(&file, &path, e))?;
                 if state.is_empty() {
                     state = if added { "rule added" } else { "rule already there" };
                 }
@@ -158,8 +164,10 @@ pub fn install(with_service: bool) -> Result<(), String> {
     let opencode = home.join(OPENCODE_DIR);
     if opencode.is_dir() {
         let plugin = OPENCODE_PLUGIN.replace("spawnSync(\"fullstop\"", &format!("spawnSync({}", json!(path)));
-        let result = write(&opencode.join("plugins/fullstop.js"), &plugin)
-            .and_then(|()| add_rule(&opencode.join("AGENTS.md"), &path))
+        let plugin_file = opencode.join("plugins/fullstop.js");
+        let rules_file = opencode.join("AGENTS.md");
+        let result = write(&plugin_file, &plugin)
+            .and_then(|()| add_rule(&rules_file, &path).map_err(|e| rule_error(&rules_file, &path, e)))
             .map(|_| "plugin installed (not tested with a live OpenCode)".into());
         report("OpenCode", result);
     } else {
@@ -255,7 +263,98 @@ fn write(path: &Path, content: &str) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
     }
-    fs::write(path, content).map_err(|e| format!("cannot write {}: {e}", path.display()))
+    // A write that fails halfway must not leave a truncated file: write a
+    // temporary file in the same directory and rename it into place.
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into());
+    let temp = path.with_file_name(format!(".{name}.fullstop-tmp-{}", std::process::id()));
+    let result = fs::write(&temp, content).and_then(|()| {
+        // Keep the permissions of the file that is replaced: a settings file
+        // that was private stays private.
+        #[cfg(unix)]
+        if let Ok(meta) = fs::metadata(path) {
+            let _ = fs::set_permissions(&temp, meta.permissions());
+        }
+        fs::rename(&temp, path)
+    });
+    if let Err(e) = result {
+        let _ = fs::remove_file(&temp);
+        return Err(format!("cannot write {}: {e}", path.display()));
+    }
+    Ok(())
+}
+
+/// The error for a rule that install could not add, with the rule itself so
+/// that the user can add it by hand instead of a bare FAILED line.
+fn rule_error(file: &Path, exe: &str, error: String) -> String {
+    format!("{error}\nAdd this to {} by hand:\n{}", file.display(), rule(exe))
+}
+
+/// Starts the daemon when there is no service manager, or finds the one that
+/// already runs. `service_error` is the reason the service did not start, when
+/// install tried one. Returns the line for the install report.
+fn ensure_daemon(exe: &Path, service_error: Option<&str>) -> Result<String, String> {
+    if let Some(pid) = crate::running_daemon() {
+        return Ok(match service_error {
+            Some(_) => format!("already running (pid {pid}); the service did not start"),
+            None => format!("already running (pid {pid})"),
+        });
+    }
+    let pid = spawn_detached(exe).map_err(|spawn| match service_error {
+        Some(error) => format!("{error}. The daemon could not be started by hand either: {spawn}"),
+        None => format!("could not start the daemon: {spawn}. Start it by hand: `{}` watch", exe.display()),
+    })?;
+    // The spawn returned, but the daemon may have died at once: only report
+    // success when it is actually there.
+    for _ in 0..10 {
+        if crate::running_daemon().is_some_and(|running| running == pid) {
+            return Ok(format!("started detached (pid {pid}); it does not start again at login"));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    Err(match service_error {
+        Some(error) => format!("{error}. The daemon was started (pid {pid}) but did not stay running"),
+        None => format!("the daemon was started (pid {pid}) but did not stay running"),
+    })
+}
+
+/// Starts `fullstop watch` detached from this process, so that it keeps
+/// running after the installer ends. Its log goes to fullstop.log next to the
+/// binary, which `fullstop uninstall` removes.
+fn spawn_detached(exe: &Path) -> Result<u32, String> {
+    use std::process::Stdio;
+    let log = exe.with_file_name("fullstop.log");
+    let (out, err) = match fs::OpenOptions::new().create(true).append(true).open(&log) {
+        Ok(file) => match file.try_clone() {
+            Ok(clone) => (Stdio::from(file), Stdio::from(clone)),
+            Err(_) => (Stdio::null(), Stdio::null()),
+        },
+        Err(_) => (Stdio::null(), Stdio::null()),
+    };
+    let mut command = Command::new(exe);
+    command.arg("watch").stdin(Stdio::null()).stdout(out).stderr(err);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // A new session, so the daemon survives the end of the installer and
+        // has no controlling terminal. When this process is already a group
+        // leader, setsid fails: the daemon still starts, and the check after
+        // the spawn shows whether it stays running.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::getpid() != libc::getpgrp() {
+                    libc::setsid();
+                }
+                Ok(())
+            });
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000 | 0x0000_0008); // CREATE_NO_WINDOW | DETACHED_PROCESS
+    }
+    let child = command.spawn().map_err(|e| format!("cannot start {} watch: {e}", exe.display()))?;
+    Ok(child.id())
 }
 
 /// Returns true when the file was there.
@@ -512,5 +611,39 @@ mod tests {
         assert_eq!(remove_rule(&rules), Ok(true));
         assert_eq!(fs::read_to_string(&rules).unwrap(), "# Mine\n");
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn write_replaces_atomically_and_keeps_permissions() {
+        let dir = env::temp_dir().join(format!("fullstop-write-{}", std::process::id()));
+        let file = dir.join("notes.md");
+        write(&file, "old\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        write(&file, "new\n").unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "new\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        // No temporary file is left behind.
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rule_error_prints_the_rule() {
+        let error = rule_error(
+            Path::new("/home/x/AGENTS.md"),
+            "/bin/fullstop",
+            "cannot write /home/x/AGENTS.md: Operation not permitted (os error 1)".into(),
+        );
+        assert!(error.contains("Add this to /home/x/AGENTS.md by hand:"));
+        assert!(error.contains("/bin/fullstop status"));
+        assert!(error.contains("## fullstop\n"));
     }
 }

@@ -434,9 +434,28 @@ fn send_key(command: &KeyCommand) -> bool {
 
 /// Ends the other `fullstop watch` processes of this user. Returns how many it ended.
 fn stop_other_daemons() -> usize {
-    let me = std::process::id();
-    let daemons = snapshot().into_iter().filter(|p| p.pid != me && stem(&p.name) == "fullstop" && p.cmd.iter().any(|a| a == "watch"));
-    daemons.filter(|p| freeze::terminate(p.pid)).count()
+    daemon_pids().into_iter().filter(|&pid| freeze::terminate(pid)).count()
+}
+
+/// The `fullstop watch` processes of this user, other than this one.
+/// The match is on the process name and the `watch` argument, so a `fullstop
+/// hook` or `fullstop config` of the same user does not count.
+fn daemon_pids_in(procs: &[Proc], me: u32) -> Vec<u32> {
+    procs
+        .iter()
+        .filter(|p| p.pid != me && stem(&p.name) == "fullstop" && p.cmd.iter().any(|a| a == "watch"))
+        .map(|p| p.pid)
+        .collect()
+}
+
+fn daemon_pids() -> Vec<u32> {
+    daemon_pids_in(&snapshot(), std::process::id())
+}
+
+/// The daemon that runs now, if any. The lowest pid, so that the answer is
+/// stable when more than one runs.
+fn running_daemon() -> Option<u32> {
+    daemon_pids().into_iter().min()
 }
 
 /// The UTC time now, as `2026-12-05 13:50:34Z`, for the daemon log.
@@ -941,12 +960,18 @@ fn suggestion_text(cfg: &Cfg) -> String {
 }
 
 fn status_text(cfg: &Cfg, free: u64, list_always: bool) -> String {
+    // The disk can be fine while the daemon is down: say so, or a failed
+    // install looks healthy.
+    let daemon = match running_daemon() {
+        Some(pid) => format!("daemon: running (pid {pid})"),
+        None => "daemon: not running, start it with `fullstop watch`".to_string(),
+    };
     if free >= cfg.block {
         let ok = format!("fullstop: OK. {} free on {} (limit {}).", gb(free), cfg.path.display(), gb(cfg.block));
-        return if list_always { format!("{ok}\n{}", suggestion_text(cfg)) } else { ok };
+        return if list_always { format!("{ok}\n{daemon}\n{}", suggestion_text(cfg)) } else { format!("{ok}\n{daemon}") };
     }
     format!(
-        "{}\nOnly commands that delete or list files are permitted.\n\
+        "{}\n{daemon}\nOnly commands that delete or list files are permitted.\n\
          Delete files until {} is free. Work then continues automatically.\n{}",
         low_disk_line(cfg, free),
         gb(cfg.block),
@@ -1061,25 +1086,35 @@ fn hook(cfg: &Cfg) -> ExitCode {
     }
 }
 
+/// True when every argument after the command is one of the known flags.
+/// An unknown argument is an error, not something to ignore: `fullstop
+/// install --help` used to run the install.
+fn only(args: &[String], flags: &[&str]) -> bool {
+    args.iter().all(|a| flags.contains(&a.as_str()))
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let cfg = cfg();
+    let rest: &[String] = args.get(1..).unwrap_or(&[]);
     match args.first().map(String::as_str) {
-        Some("watch") => watch(&cfg, args.contains(&"--service".to_string())),
-        Some("status") => println!("{}", status_text(&cfg, free(&cfg), args.contains(&"--list".to_string()))),
-        Some("resume") => resume(&cfg),
-        Some("hook") => return hook(&cfg),
-        Some("install") | Some("config") => {
-            let result = match args[0].as_str() {
-                "install" => install::install(!args.contains(&"--no-service".to_string())),
-                _ => config(&args[1..]),
-            };
-            if let Err(error) = result {
+        Some("watch") if only(rest, &["--service"]) => watch(&cfg, args.contains(&"--service".to_string())),
+        Some("status") if only(rest, &["--list"]) => println!("{}", status_text(&cfg, free(&cfg), args.contains(&"--list".to_string()))),
+        Some("resume") if rest.is_empty() => resume(&cfg),
+        Some("hook") if rest.is_empty() => return hook(&cfg),
+        Some("install") if only(rest, &["--no-service"]) => {
+            if let Err(error) = install::install(!args.contains(&"--no-service".to_string())) {
                 eprintln!("fullstop: {error}");
                 return ExitCode::FAILURE;
             }
         }
-        Some("update") => match env::current_exe().map_err(|e| e.to_string()).and_then(|exe| update::update(&exe)) {
+        Some("config") => {
+            if let Err(error) = config(rest) {
+                eprintln!("fullstop: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
+        Some("update") if rest.is_empty() => match env::current_exe().map_err(|e| e.to_string()).and_then(|exe| update::update(&exe)) {
             Ok(Some(tag)) => println!("fullstop: updated to {tag}. The daemon restarts in some seconds."),
             Ok(None) => println!("fullstop: {} is the latest release.", env!("CARGO_PKG_VERSION")),
             Err(error) => {
@@ -1087,8 +1122,8 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         },
-        Some("--version") => println!("fullstop {}", env!("CARGO_PKG_VERSION")),
-        Some("uninstall") => {
+        Some("--version") if rest.is_empty() => println!("fullstop {}", env!("CARGO_PKG_VERSION")),
+        Some("uninstall") if rest.is_empty() => {
             install::uninstall();
             resume(&cfg);
         }
@@ -1291,5 +1326,28 @@ mod tests {
     fn finds_nested_command() {
         let json = serde_json::json!({"tool_name": "Bash", "tool_input": {"command": "ls"}});
         assert_eq!(find_command(&json), Some("ls"));
+    }
+
+    #[test]
+    fn rejects_unknown_arguments() {
+        assert!(only(&[], &["--service"]));
+        assert!(only(&["--service".to_string()], &["--service"]));
+        assert!(!only(&["--help".to_string()], &["--service"]));
+        assert!(!only(&["--no-service".to_string()], &["--service"]));
+        assert!(!only(&["--service".to_string(), "extra".to_string()], &["--service"]));
+    }
+
+    #[test]
+    fn finds_a_running_daemon() {
+        let me = 99;
+        let procs = [
+            proc(10, 1, "fullstop", &["fullstop", "watch"]),
+            proc(11, 1, "fullstop", &["fullstop", "hook"]),
+            proc(12, 1, "fullstop", &["fullstop", "watch"]),
+            proc(99, 1, "fullstop", &["fullstop", "watch"]), // this process: not counted
+            proc(13, 1, "watch", &["watch"]),                 // another program named watch
+        ];
+        assert_eq!(daemon_pids_in(&procs, me), [10, 12]);
+        assert_eq!(daemon_pids_in(&[], me), Vec::<u32>::new());
     }
 }
