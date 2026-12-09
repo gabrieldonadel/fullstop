@@ -85,15 +85,15 @@ Use `fullstop install --no-service` when you run the daemon with your own proces
 
 ### Machines without a service manager
 
-A detached daemon does not survive a reboot. To keep it running, check every few minutes whether it runs and start it when it does not. For example, this cron entry checks every 5 minutes:
+A detached daemon does not survive a reboot. When install starts the daemon detached, it also sets up a check every 5 minutes that restarts the daemon when it is down (Linux and macOS). The entry it adds to the crontab is:
 
 ```sh
 */5 * * * * pgrep -u "$(id -u)" -f '[f]ullstop watch' >/dev/null 2>&1 || nohup "$HOME/.local/bin/fullstop" watch >> "$HOME/.local/bin/fullstop.log" 2>&1 &
 ```
 
-The `-u` counts only this user's daemons, and the `[f]` keeps the pattern from matching the cron line itself. A check every 5 minutes costs one `pgrep` per check and does nothing while the daemon runs.
+Install writes the entry with the path of the installed binary. The `-u` counts only this user's daemons, and the `[f]` keeps the pattern from matching the cron line itself. A check every 5 minutes costs one `pgrep` per check and does nothing while the daemon runs. `fullstop uninstall` removes the entry.
 
-Remove the entry before uninstalling (`crontab -e`, delete the line): uninstall keeps the binary, so the entry would restart a daemon with no hooks or rules, which still freezes commands on a low disk.
+On Windows, install does not set up the check yet. An entry you added by hand is not removed by uninstall: remove it before uninstalling. Otherwise it restarts a daemon with no hooks or rules, which still freezes commands on a low disk.
 
 ## Commands
 
