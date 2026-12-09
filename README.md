@@ -83,6 +83,16 @@ The installer downloads one binary to `~/.local/bin` (Windows: `%LOCALAPPDATA%\f
 
 Use `fullstop install --no-service` when you run the daemon with your own process manager. It registers the hooks and the rules and starts no daemon: start `fullstop watch` yourself.
 
+### Machines without a service manager
+
+A detached daemon does not survive a reboot. To keep it running, check every few minutes whether it runs and start it when it does not. For example, this cron entry checks every 5 minutes:
+
+```sh
+*/5 * * * * pgrep -f 'fullstop wat[ch]' >/dev/null 2>&1 || nohup "$HOME/.local/bin/fullstop" watch >> "$HOME/.local/bin/fullstop.log" 2>&1 &
+```
+
+On macOS, a launchd agent does the same; on Windows, a scheduled task. A check every 5 minutes costs one `pgrep` per check and does nothing while the daemon runs.
+
 ## Commands
 
 | Command | Function |

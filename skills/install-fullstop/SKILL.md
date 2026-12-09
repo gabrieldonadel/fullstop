@@ -33,7 +33,7 @@ The installer downloads one binary and runs `fullstop install`. That command:
 Read the installer output. Each line shows one part: `daemon`, then one line for each harness.
 
 - If a line shows `FAILED`, show that line to the user and stop.
-- If the `daemon` line says the daemon started detached, it does not start again at login. The line also gives the reason that the service did not start: show it to the user, and tell them to run `fullstop install` again after a reboot, or to set up a service for `fullstop watch`.
+- If the `daemon` line says the daemon started detached, it does not start again at login. The line also gives the reason that the service did not start: show it to the user, and tell them to run `fullstop install` again after a reboot, or to set up something that restarts it — a service for `fullstop watch`, or a periodic check such as the cron entry in "Machines without a service manager" in the README.
 - If a rule line shows `FAILED`, the output includes the rule itself. Show it to the user so they can add it by hand.
 
 Then run the binary that the installer printed, with `status`:
