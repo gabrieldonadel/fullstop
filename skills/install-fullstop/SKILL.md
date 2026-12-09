@@ -33,7 +33,7 @@ The installer downloads one binary and runs `fullstop install`. That command:
 Read the installer output. Each line shows one part: `daemon`, then one line for each harness.
 
 - If a line shows `FAILED`, show that line to the user and stop.
-- If the `daemon` line says the daemon started detached, it does not start again at login, but install also set up a check every 5 minutes that restarts it when it is down (Linux and macOS). The line also gives the reason that the service did not start: show it to the user. If the line says the check could not be set up, show that reason too.
+- If the `daemon` line says the daemon started detached, it does not start again at login, but install also set up a check every 5 minutes that restarts it when it is down (Linux and macOS). The line also gives the reason that the service did not start: show it to the user. If the line says the check could not be set up, or that no cron daemon runs, show that to the user too: the daemon then does not start again after a reboot.
 - If a rule line shows `FAILED`, the output includes the rule itself. Show it to the user so they can add it by hand.
 
 Then run the binary that the installer printed, with `status`:
