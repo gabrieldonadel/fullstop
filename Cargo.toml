@@ -1,6 +1,6 @@
 [package]
 name = "fullstop"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 description = "Disk space guard for AI coding agents: blocks and freezes agent commands before the disk is full."
 keywords = ["disk-space", "ai-agents", "claude-code", "daemon", "cli"]
