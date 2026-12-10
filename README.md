@@ -93,7 +93,11 @@ A detached daemon does not survive a reboot. When install starts the daemon deta
 
 Install writes the entry with the path of the installed binary. The `-u` counts only this user's daemons, and the `[f]` keeps the pattern from matching the cron line itself. A check every 5 minutes costs one `pgrep` per check and does nothing while the daemon runs. The entry needs a cron daemon that runs: when there is none, install says so. `fullstop uninstall` removes the entry, and so does a later `fullstop install` that can start the service.
 
-The entry lives in the system crontab, so it does not survive a machine whose system image is replaced: a new image has no `cron` package and no crontab, and the daemon is gone too. Re-running `fullstop install` restores the entry when cron is there; when it is not, install says so and names the package to install. `fullstop status` shows a `watchdog:` line for a daemon that runs, so a missing entry is visible instead of silent. On a machine like that, the daemon also needs a supervisor outside the system image — for example in the home directory — to come back after a replacement; the cron entry only restarts a daemon on a machine that stays up.
+The hook is a second check, and it needs no cron. When install started the daemon detached, the hook of each agent looks for the daemon on each tool call and starts it when it is down. This needs only files in the home directory (`~/.config/fullstop/detached` and the binary), so it also works after a reboot and on Windows.
+
+The cron entry is in the crontab of the user, which is not in the home directory. On a machine that replaces its system image and keeps only the home directory, the new image has no crontab and possibly no `cron` package, and the daemon is gone too. There, the hook starts the daemon again at the next tool call. An agent with no hook (Muse) gets no daemon until `fullstop install` runs again: run it when the machine starts.
+
+When a daemon was started detached, `fullstop status` shows a `watchdog:` line with the state of the cron entry, so a missing entry is visible. With a service, there is no entry and no line.
 
 On Windows, install does not set up the check yet. If you set up a check of your own in another way, remove it before uninstalling. Otherwise it restarts a daemon with no hooks or rules, which still freezes commands on a low disk.
 

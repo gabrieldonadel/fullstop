@@ -63,6 +63,46 @@ fn config_file() -> PathBuf {
     home().join(".config/fullstop/config")
 }
 
+/// Install writes this file when it starts the daemon detached, because no
+/// service manager restarts the daemon then. While the file is there, the hook
+/// starts a daemon that is down, and `status` shows the periodic check.
+fn detached_marker() -> PathBuf {
+    config_file().with_file_name("detached")
+}
+
+/// Each daemon holds a shared lock on this file for all of its life. A lock
+/// that is free tells the hook that no daemon runs, with no look at the
+/// process list.
+fn daemon_lock() -> Option<fs::File> {
+    let path = config_file().with_file_name("daemon.lock");
+    fs::create_dir_all(path.parent()?).ok()?;
+    fs::OpenOptions::new().create(true).append(true).open(path).ok()
+}
+
+/// Starts the daemon when install started it detached and it is down now.
+/// The hook calls this on each tool call, so the usual case must cost almost
+/// nothing: one look for a file on a machine with a service, one lock attempt
+/// while the daemon runs.
+fn revive_daemon() {
+    if !detached_marker().exists() {
+        return;
+    }
+    let Some(lock) = daemon_lock() else { return };
+    // The exclusive lock fails while a daemon holds its shared lock. This
+    // process holds it until it ends, so a second hook starts no second daemon.
+    if lock.try_lock().is_err() {
+        return;
+    }
+    // The daemon of an older version holds no lock, and a daemon that
+    // restarts is without it for a moment: ask the process list too.
+    if running_daemon().is_some() {
+        return;
+    }
+    if let Ok(exe) = env::current_exe() {
+        let _ = install::spawn_detached(&exe);
+    }
+}
+
 /// One setting. The environment variable has priority, then the config file.
 fn setting(file: &str, key: &str) -> Option<String> {
     let var = format!("FULLSTOP_{}", key.replace('-', "_").to_uppercase());
@@ -495,6 +535,12 @@ fn watch(cfg: &Cfg, service: bool) -> ! {
         // The log file is next to the binary: %LOCALAPPDATA%\fullstop\fullstop.log.
         let log = env::current_exe().map_or_else(|_| "fullstop.log".into(), |exe| exe.with_file_name("fullstop.log"));
         freeze::detach_console(&log);
+    }
+    // Held until the process ends. See `daemon_lock`. A hook that starts this
+    // daemon holds the lock for a moment: wait for it.
+    let lock = daemon_lock();
+    if let Some(lock) = &lock {
+        let _ = lock.lock_shared();
     }
     // A daemon that was ended left its frozen processes stopped: the list of them
     // was only in its memory. If the disk is not low now, resume all of them.
@@ -969,8 +1015,8 @@ fn suggestion_text(cfg: &Cfg) -> String {
 }
 
 /// `daemon` is the pid of the daemon that runs, if any. `watchdog` is the
-/// `watchdog:` line for a daemon that runs, or `None` when it is down:
-/// a daemon that is down has no check to report. `suggestions` gives the
+/// `watchdog:` line, or `None` when a service or the user runs the daemon:
+/// there is no periodic check to report then. `suggestions` gives the
 /// list of deletions: it scans the disk, so it runs only when the list is shown.
 fn status_text(cfg: &Cfg, free: u64, list_always: bool, daemon: Option<u32>, watchdog: Option<&str>, suggestions: impl Fn() -> String) -> String {
     // The disk can be fine while the daemon is down: say so, or a failed
@@ -980,8 +1026,7 @@ fn status_text(cfg: &Cfg, free: u64, list_always: bool, daemon: Option<u32>, wat
         Some(pid) => format!("daemon: running (pid {pid})"),
         None => "daemon: not running, start it with `fullstop install`".to_string(),
     };
-    // The watchdog line follows the daemon line: the check belongs to the
-    // daemon that runs.
+    // The watchdog line follows the daemon line: it says what restarts the daemon.
     let watchdog = watchdog.map_or(String::new(), |line| format!("\n{line}"));
     if free >= cfg.block {
         let ok = format!("fullstop: OK. {} free on {} (limit {}).", gb(free), cfg.path.display(), gb(cfg.block));
@@ -1053,6 +1098,7 @@ fn find_command(value: &serde_json::Value) -> Option<&str> {
 }
 
 fn hook(cfg: &Cfg) -> ExitCode {
+    revive_daemon();
     let free = free(cfg);
     if free >= cfg.block {
         return ExitCode::SUCCESS;
@@ -1144,10 +1190,11 @@ fn main() -> ExitCode {
         Some("watch") => watch(&cfg, args.contains(&"--service".to_string())),
         Some("status") => {
             let list = args.contains(&"--list".to_string());
-            let daemon = running_daemon();
-            // The watchdog line says whether the running daemon is checked
-            // every 5 minutes. A daemon that is down has no check to report.
-            let watchdog = if daemon.is_some() { install::watchdog_state() } else { None };
+            let procs = snapshot();
+            let daemon = daemon_pids_in(&procs, std::process::id()).into_iter().min();
+            // Only for a daemon that install started detached. With a service,
+            // "no cron entry" is the usual state and not something to report.
+            let watchdog = if detached_marker().exists() { install::watchdog_state(&procs) } else { None };
             println!("{}", status_text(&cfg, free(&cfg), list, daemon, watchdog.as_deref(), || suggestion_text(&cfg)));
         }
         Some("resume") => resume(&cfg),
@@ -1401,7 +1448,7 @@ mod tests {
         let ok = status_text(&cfg, 20 * GB, false, Some(7), Some(watchdog), list);
         assert_eq!(ok.lines().nth(1), Some("daemon: running (pid 7)"));
         assert_eq!(ok.lines().nth(2), Some(watchdog));
-        // A daemon that is down has no check to report.
+        // A service runs the daemon: there is no check to report.
         let down = status_text(&cfg, 20 * GB, false, None, None, list);
         assert_eq!(down.lines().nth(1), Some("daemon: not running, start it with `fullstop install`"));
         assert_eq!(down.lines().nth(2), None);
