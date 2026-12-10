@@ -64,6 +64,21 @@ pub fn terminate(pid: u32) -> bool {
     }
 }
 
+/// Process creation flag: the new process gets no console.
+#[cfg(windows)]
+pub const DETACHED_PROCESS: u32 = 0x0000_0008;
+
+/// True when this process has a console.
+#[cfg(windows)]
+pub fn has_console() -> bool {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetConsoleCP() -> u32;
+    }
+    // SAFETY: no arguments and no preconditions. The result is 0 when the process has no console.
+    unsafe { GetConsoleCP() != 0 }
+}
+
 /// Task Scheduler gives a console program a visible console window. The daemon
 /// leaves that console, so the window closes and nobody can end the daemon by accident.
 /// With no console, the log lines of the daemon go to `log`.

@@ -76,12 +76,20 @@ The installer downloads one binary to `~/.local/bin` (Windows: `%LOCALAPPDATA%\f
 
 `fullstop install` does the full setup. It is safe to run again.
 
-- It starts the daemon as a service: systemd on Linux, launchd on macOS, Task Scheduler on Windows.
+- It starts the daemon as a service: systemd on Linux, launchd on macOS, Task Scheduler on Windows. When the service does not start, for example with no service manager, it starts `fullstop watch` detached instead and checks that it stays running. A detached daemon does not start again at login, so the agent hooks start it when it is down; its log is `fullstop.log` next to the binary.
 - It registers the hook in each agent harness that it finds: Claude Code, Codex CLI, Gemini CLI, Grok Build, Cursor, OpenCode.
 - It adds the fullstop rule to the instruction file of each harness.
-- It keeps your other settings and writes a `.fullstop-bak` copy of each settings file that it changes.
+- It keeps your other settings and writes a `.fullstop-bak` copy of each settings file that it changes. A write on a full disk cannot leave a truncated file, and a settings file that is a symbolic link stays a link.
 
-Use `fullstop install --no-service` on a machine with no service manager, then start `fullstop watch` yourself.
+Use `fullstop install --no-service` when you run the daemon with your own process manager. It registers the hooks and the rules and starts no daemon: start `fullstop watch` yourself.
+
+### Machines without a service manager
+
+A detached daemon does not survive a reboot, and no service manager starts it again. So when install starts the daemon detached, the hook of each agent looks for the daemon on each tool call and starts it when it is down. The check costs some milliseconds while the daemon runs.
+
+This needs only files in the home directory (`~/.config/fullstop/detached` and the binary). It also works on a machine that replaces its system image and keeps only the home directory. A later `fullstop install` that can start the service turns it off, and so do `fullstop install --no-service` and `fullstop uninstall`.
+
+An agent with no hook (Muse) has nothing that starts the daemon. There, run `fullstop install` again when the machine starts, or let something that runs regularly call `fullstop hook < /dev/null`: it starts the daemon when it is down and does nothing else.
 
 ## Commands
 
@@ -92,7 +100,7 @@ Use `fullstop install --no-service` on a machine with no service manager, then s
 | `fullstop config` | Shows the settings, or changes one setting. |
 | `fullstop update` | Installs the latest release now. |
 | `fullstop watch` | Daemon. Polls the free space and freezes or resumes processes. |
-| `fullstop status` | Prints the free space. When space is low, or with `--list`, also the suggested deletions. |
+| `fullstop status` | Prints the free space and whether the daemon runs. When space is low, or with `--list`, also the suggested deletions. |
 | `fullstop hook` | Pre-tool hook. Exit code 2 and a reason on stderr while the disk is low. |
 | `fullstop resume` | Resumes all child processes of agents. Use it after a daemon crash. |
 
@@ -124,7 +132,7 @@ The settings are in `~/.config/fullstop/config`. An environment variable such as
 
 The daemon looks for a new release when it starts, and then one time each day. It downloads the new binary, runs it to check it, replaces the old binary, and restarts itself.
 
-- On macOS, the daemon log is `~/Library/Logs/fullstop.log`. On Linux, use `journalctl --user -u fullstop`.
+- On macOS, the daemon log is `~/Library/Logs/fullstop.log`. On Linux, use `journalctl --user -u fullstop`. A daemon started detached logs to `fullstop.log` next to the binary.
 - It does not update while processes are frozen or while the disk is low.
 - `fullstop update` does the update immediately.
 - `fullstop config auto-update off` stops the automatic updates.
