@@ -65,7 +65,7 @@ fn config_file() -> PathBuf {
 
 /// Install writes this file when it starts the daemon detached, because no
 /// service manager restarts the daemon then. While the file is there, the hook
-/// starts a daemon that is down, and `status` shows the periodic check.
+/// starts a daemon that is down.
 fn detached_marker() -> PathBuf {
     config_file().with_file_name("detached")
 }
@@ -1014,11 +1014,9 @@ fn suggestion_text(cfg: &Cfg) -> String {
             If a delete does not increase the free space, a process still holds the file open. Stop that process."
 }
 
-/// `daemon` is the pid of the daemon that runs, if any. `watchdog` is the
-/// `watchdog:` line, or `None` when a service or the user runs the daemon:
-/// there is no periodic check to report then. `suggestions` gives the
+/// `daemon` is the pid of the daemon that runs, if any. `suggestions` gives the
 /// list of deletions: it scans the disk, so it runs only when the list is shown.
-fn status_text(cfg: &Cfg, free: u64, list_always: bool, daemon: Option<u32>, watchdog: Option<&str>, suggestions: impl Fn() -> String) -> String {
+fn status_text(cfg: &Cfg, free: u64, list_always: bool, daemon: Option<u32>, suggestions: impl Fn() -> String) -> String {
     // The disk can be fine while the daemon is down: say so, or a failed
     // install looks healthy. The hint is `install`, not `watch`: an agent reads
     // this, and `watch` does not return.
@@ -1026,15 +1024,13 @@ fn status_text(cfg: &Cfg, free: u64, list_always: bool, daemon: Option<u32>, wat
         Some(pid) => format!("daemon: running (pid {pid})"),
         None => "daemon: not running, start it with `fullstop install`".to_string(),
     };
-    // The watchdog line follows the daemon line: it says what restarts the daemon.
-    let watchdog = watchdog.map_or(String::new(), |line| format!("\n{line}"));
     if free >= cfg.block {
         let ok = format!("fullstop: OK. {} free on {} (limit {}).", gb(free), cfg.path.display(), gb(cfg.block));
-        return if list_always { format!("{ok}\n{daemon}{watchdog}\n{}", suggestions()) } else { format!("{ok}\n{daemon}{watchdog}") };
+        return if list_always { format!("{ok}\n{daemon}\n{}", suggestions()) } else { format!("{ok}\n{daemon}") };
     }
     format!(
         "{}\nOnly commands that delete or list files are permitted.\n\
-         Delete files until {} is free. Work then continues automatically.\n{daemon}{watchdog}\n{}",
+         Delete files until {} is free. Work then continues automatically.\n{daemon}\n{}",
         low_disk_line(cfg, free),
         gb(cfg.block),
         suggestions()
@@ -1190,12 +1186,7 @@ fn main() -> ExitCode {
         Some("watch") => watch(&cfg, args.contains(&"--service".to_string())),
         Some("status") => {
             let list = args.contains(&"--list".to_string());
-            let procs = snapshot();
-            let daemon = daemon_pids_in(&procs, std::process::id()).into_iter().min();
-            // Only for a daemon that install started detached. With a service,
-            // "no cron entry" is the usual state and not something to report.
-            let watchdog = if detached_marker().exists() { install::watchdog_state(&procs) } else { None };
-            println!("{}", status_text(&cfg, free(&cfg), list, daemon, watchdog.as_deref(), || suggestion_text(&cfg)));
+            println!("{}", status_text(&cfg, free(&cfg), list, running_daemon(), || suggestion_text(&cfg)));
         }
         Some("resume") => resume(&cfg),
         Some("hook") => return hook(&cfg),
@@ -1443,19 +1434,15 @@ mod tests {
     fn status_shows_the_daemon() {
         let cfg = Cfg { block: 10 * GB, min_free: 3 * GB, resume: 5 * GB, ..cfg() };
         let list = || "the list".to_string();
-        let watchdog = "watchdog: a cron entry checks every 5 minutes and restarts the daemon when it is down";
-        // Disk fine: the daemon line is the second line, the watchdog line the third.
-        let ok = status_text(&cfg, 20 * GB, false, Some(7), Some(watchdog), list);
+        // Disk fine: the daemon line is the second line.
+        let ok = status_text(&cfg, 20 * GB, false, Some(7), list);
         assert_eq!(ok.lines().nth(1), Some("daemon: running (pid 7)"));
-        assert_eq!(ok.lines().nth(2), Some(watchdog));
-        // A service runs the daemon: there is no check to report.
-        let down = status_text(&cfg, 20 * GB, false, None, None, list);
+        let down = status_text(&cfg, 20 * GB, false, None, list);
         assert_eq!(down.lines().nth(1), Some("daemon: not running, start it with `fullstop install`"));
-        assert_eq!(down.lines().nth(2), None);
         // Low disk: the first line stays, and the daemon line does not split the instructions.
-        let low = status_text(&cfg, GB, false, Some(7), Some("watchdog: no cron entry"), list);
+        let low = status_text(&cfg, GB, false, Some(7), list);
         assert!(low.starts_with("fullstop: LOW DISK"));
-        assert!(low.contains("Work then continues automatically.\ndaemon: running (pid 7)\nwatchdog: no cron entry\nthe list"));
+        assert!(low.contains("Work then continues automatically.\ndaemon: running (pid 7)\nthe list"));
     }
 
     #[test]

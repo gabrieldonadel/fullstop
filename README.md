@@ -76,7 +76,7 @@ The installer downloads one binary to `~/.local/bin` (Windows: `%LOCALAPPDATA%\f
 
 `fullstop install` does the full setup. It is safe to run again.
 
-- It starts the daemon as a service: systemd on Linux, launchd on macOS, Task Scheduler on Windows. When the service does not start, for example with no service manager, it starts `fullstop watch` detached instead and checks that it stays running. A detached daemon does not start again at login; its log is `fullstop.log` next to the binary.
+- It starts the daemon as a service: systemd on Linux, launchd on macOS, Task Scheduler on Windows. When the service does not start, for example with no service manager, it starts `fullstop watch` detached instead and checks that it stays running. A detached daemon does not start again at login, so the agent hooks start it when it is down; its log is `fullstop.log` next to the binary.
 - It registers the hook in each agent harness that it finds: Claude Code, Codex CLI, Gemini CLI, Grok Build, Cursor, OpenCode.
 - It adds the fullstop rule to the instruction file of each harness.
 - It keeps your other settings and writes a `.fullstop-bak` copy of each settings file that it changes. A write on a full disk cannot leave a truncated file, and a settings file that is a symbolic link stays a link.
@@ -85,21 +85,11 @@ Use `fullstop install --no-service` when you run the daemon with your own proces
 
 ### Machines without a service manager
 
-A detached daemon does not survive a reboot. When install starts the daemon detached, it also sets up a check every 5 minutes that restarts the daemon when it is down (Linux and macOS). The entry it adds to the crontab is:
+A detached daemon does not survive a reboot, and no service manager starts it again. So when install starts the daemon detached, the hook of each agent looks for the daemon on each tool call and starts it when it is down. The check costs some milliseconds while the daemon runs.
 
-```sh
-*/5 * * * * pgrep -u "$(id -u)" -f '[f]ullstop watch' >/dev/null 2>&1 || nohup "$HOME/.local/bin/fullstop" watch >> "$HOME/.local/bin/fullstop.log" 2>&1 &
-```
+This needs only files in the home directory (`~/.config/fullstop/detached` and the binary). It also works on a machine that replaces its system image and keeps only the home directory. A later `fullstop install` that can start the service turns it off, and so do `fullstop install --no-service` and `fullstop uninstall`.
 
-Install writes the entry with the path of the installed binary. The `-u` counts only this user's daemons, and the `[f]` keeps the pattern from matching the cron line itself. A check every 5 minutes costs one `pgrep` per check and does nothing while the daemon runs. The entry needs a cron daemon that runs: when there is none, install says so. `fullstop uninstall` removes the entry, and so does a later `fullstop install` that can start the service.
-
-The hook is a second check, and it needs no cron. When install started the daemon detached, the hook of each agent looks for the daemon on each tool call and starts it when it is down. This needs only files in the home directory (`~/.config/fullstop/detached` and the binary), so it also works after a reboot and on Windows.
-
-The cron entry is in the crontab of the user, which is not in the home directory. On a machine that replaces its system image and keeps only the home directory, the new image has no crontab and possibly no `cron` package, and the daemon is gone too. There, the hook starts the daemon again at the next tool call. An agent with no hook (Muse) gets no daemon until `fullstop install` runs again: run it when the machine starts.
-
-When a daemon was started detached, `fullstop status` shows a `watchdog:` line with the state of the cron entry, so a missing entry is visible. With a service, there is no entry and no line.
-
-On Windows, install does not set up the check yet. If you set up a check of your own in another way, remove it before uninstalling. Otherwise it restarts a daemon with no hooks or rules, which still freezes commands on a low disk.
+An agent with no hook (Muse) has nothing that starts the daemon. There, run `fullstop install` again when the machine starts, or let something that runs regularly call `fullstop hook < /dev/null`: it starts the daemon when it is down and does nothing else.
 
 ## Commands
 

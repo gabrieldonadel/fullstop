@@ -130,28 +130,23 @@ pub fn install(with_service: bool) -> Result<(), String> {
     if with_service {
         match install_service(&exe, &home) {
             Ok(()) => {
-                // The service restarts the daemon now. A periodic check that an
-                // earlier install set up would start a second daemon when the
-                // user stops the service.
-                let check = match uninstall_watchdog() {
-                    Ok(true) => ". The periodic check of an earlier install is removed",
-                    _ => "",
-                };
+                // The service restarts the daemon now: the hook must not start one.
                 let _ = fs::remove_file(crate::detached_marker());
-                report("daemon", Ok(format!("started, and it starts again at login{check}")));
+                report("daemon", Ok("started, and it starts again at login".into()));
             }
             Err(error) => report(
                 "daemon",
                 ensure_daemon(&exe, &error).map(|line| {
                     // No service restarts this daemon. The marker tells the hook
-                    // to start it when it is down, and `status` to show the check.
+                    // to start it when it is down.
                     let marker = crate::detached_marker();
                     let marked = marker.parent().is_some_and(|dir| fs::create_dir_all(dir).is_ok()) && fs::write(&marker, "").is_ok();
-                    let hooks = if marked { " The hook of an agent also starts the daemon when it is down." } else { "" };
-                    match install_watchdog(&exe) {
-                        Ok(check) => format!("{line}. {check}.{hooks}"),
-                        Err(check) => format!("{line}. The periodic check could not be set up ({check}).{hooks}"),
-                    }
+                    let restart = if marked {
+                        "It does not start again at login, but the hook of an agent starts it when it is down"
+                    } else {
+                        "It does not start again at login"
+                    };
+                    format!("{line}. {restart}.")
                 }),
             ),
         }
@@ -230,14 +225,8 @@ pub fn install(with_service: bool) -> Result<(), String> {
 pub fn uninstall() {
     let home = crate::home();
     report("daemon", uninstall_service(&home).map(|()| "service removed".into()));
-    // Remove the periodic check before stopping the daemon, so that it cannot
-    // restart a daemon that has no hooks or rules. Most machines have no
-    // check: say something only when there was one.
-    let _ = fs::remove_file(crate::detached_marker()); // the hook must not start it again either
-    match uninstall_watchdog() {
-        Ok(false) => {}
-        result => report("watchdog", result.map(|_| "periodic check removed".into())),
-    }
+    // Before the daemon stops: the hook must not start it again.
+    let _ = fs::remove_file(crate::detached_marker());
     // A daemon that does not belong to the service (started by hand, or left by an
     // older version after its restart on Windows) must stop too.
     let stopped = crate::stop_other_daemons();
@@ -434,59 +423,6 @@ pub fn spawn_detached(exe: &Path) -> Result<std::process::Child, String> {
     command.spawn().map_err(|e| format!("cannot start {} watch: {e}", exe.display()))
 }
 
-/// The comment that install writes above its cron entry, so that a reader of
-/// the crontab knows where the entry comes from.
-#[cfg(unix)]
-const WATCHDOG_MARKER: &str = "# fullstop watchdog";
-
-/// The cron entry that restarts the daemon when it is not running. The check
-/// counts only this user's daemons, and the `[f]` keeps the pattern from
-/// matching the cron line itself.
-#[cfg(unix)]
-fn watchdog_cron_line(exe: &Path) -> String {
-    // cron reads a `%` as the end of the command, unless a backslash is before it.
-    let path = |p: &Path| p.display().to_string().replace('%', "\\%");
-    format!(
-        "*/5 * * * * pgrep -u \"$(id -u)\" -f '[f]ullstop watch' >/dev/null 2>&1 || nohup \"{exe}\" watch >> \"{log}\" 2>&1 &",
-        exe = path(exe),
-        log = path(&exe.with_file_name("fullstop.log"))
-    )
-}
-
-/// True for the marker and for each watchdog entry: a cron job with the
-/// `pgrep` pattern of the entry. That includes an entry of an older version,
-/// and one that the user added by hand from the README.
-#[cfg(unix)]
-fn is_watchdog_line(line: &str) -> bool {
-    let line = line.trim();
-    line == WATCHDOG_MARKER || (!line.starts_with('#') && line.contains("[f]ullstop watch"))
-}
-
-/// Adds the watchdog entry to a crontab text, in place of each entry that is
-/// there. Returns the new text, or `None` when the crontab has this entry already.
-#[cfg(unix)]
-fn with_watchdog(crontab: &str, line: &str) -> Option<String> {
-    let entries: Vec<&str> = crontab.lines().filter(|l| is_watchdog_line(l)).map(str::trim).collect();
-    if entries == [WATCHDOG_MARKER, line] {
-        return None;
-    }
-    let mut text = without_watchdog(crontab).unwrap_or_else(|| crontab.to_string());
-    if !text.is_empty() && !text.ends_with('\n') {
-        text.push('\n');
-    }
-    Some(format!("{text}{WATCHDOG_MARKER}\n{line}\n"))
-}
-
-/// Removes the marker and each watchdog entry from a crontab text. All other
-/// lines stay as they are. Returns the new text, or `None` when there is no entry.
-#[cfg(unix)]
-fn without_watchdog(crontab: &str) -> Option<String> {
-    if !crontab.lines().any(is_watchdog_line) {
-        return None;
-    }
-    Some(crontab.lines().filter(|l| !is_watchdog_line(l)).map(|l| format!("{l}\n")).collect())
-}
-
 /// Returns true when the file was there.
 fn remove_file(path: &Path) -> Result<bool, String> {
     match fs::remove_file(path) {
@@ -593,88 +529,6 @@ fn run(program: &str, args: &[&str]) -> Result<(), String> {
     Err(format!("`{program} {}` failed: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim()))
 }
 
-/// What `crontab -l` found. `Missing` and `Empty` differ: with no `crontab`
-/// program there is no check to set up, while an empty crontab takes one.
-#[cfg(unix)]
-enum Crontab {
-    Missing,
-    Empty,
-    Present(String),
-}
-
-/// The user's crontab. Other failures are errors: overwriting a crontab that
-/// could not be read would delete the user's jobs.
-#[cfg(unix)]
-fn read_crontab() -> Result<Crontab, String> {
-    // LC_ALL=C: the "no crontab" message must be the English one.
-    let out = match Command::new("crontab").arg("-l").env("LC_ALL", "C").output() {
-        Ok(out) => out,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Crontab::Missing),
-        Err(e) => return Err(format!("cannot run crontab: {e}")),
-    };
-    if out.status.success() {
-        // Not a lossy conversion: the text goes back into the crontab, and a
-        // replaced byte would change a job of the user.
-        return String::from_utf8(out.stdout)
-            .map(Crontab::Present)
-            .map_err(|_| "the crontab is not valid UTF-8, so it was not changed".into());
-    }
-    let error = String::from_utf8_lossy(&out.stderr);
-    if error.contains("no crontab") {
-        return Ok(Crontab::Empty);
-    }
-    Err(format!("`crontab -l` failed: {}", error.trim()))
-}
-
-/// The fix when there is no `crontab` program: install cron, then run
-/// `fullstop install` again so that it sets the check up.
-#[cfg(unix)]
-fn no_crontab_program() -> String {
-    if cfg!(target_os = "macos") {
-        "there is no `crontab` program on this machine; cron comes with macOS, so check that it has not been removed, then run `fullstop install` again".to_string()
-    } else {
-        "there is no `crontab` program on this machine; install the `cron` package with your system package manager (for example `apt-get install cron` on Debian/Ubuntu) and run `fullstop install` again".to_string()
-    }
-}
-
-#[cfg(unix)]
-fn write_crontab(text: &str) -> Result<(), String> {
-    use std::io::Write;
-    use std::process::Stdio;
-    let mut child = Command::new("crontab")
-        .arg("-")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                no_crontab_program()
-            } else {
-                format!("cannot run crontab: {e}")
-            }
-        })?;
-    // The input closes when `stdin` is dropped here, so crontab can end.
-    let written = child.stdin.take().map_or(Ok(()), |mut stdin| stdin.write_all(text.as_bytes()));
-    let out = child.wait_with_output().map_err(|e| format!("cannot run crontab: {e}"))?;
-    if out.status.success() {
-        return written.map_err(|e| format!("cannot write the crontab: {e}"));
-    }
-    Err(format!("`crontab -` failed: {}", String::from_utf8_lossy(&out.stderr).trim()))
-}
-
-/// True when a cron daemon runs. Without one, a cron entry has no effect.
-/// macOS starts cron by itself when a crontab is there, so only Linux can tell.
-#[cfg(unix)]
-fn cron_runs(procs: &[crate::Proc]) -> bool {
-    if !cfg!(target_os = "linux") {
-        return true;
-    }
-    let is_cron = |text: &String| ["cron", "crond", "fcron"].contains(&crate::stem(text).as_str());
-    // BusyBox runs it as `busybox crond`: look at the arguments too.
-    procs.iter().any(|p| is_cron(&p.name) || p.cmd.iter().take(2).any(is_cron))
-}
-
 const PLIST: &str = "Library/LaunchAgents/dev.fullstop.plist";
 const UNIT: &str = ".config/systemd/user/fullstop.service";
 
@@ -771,99 +625,6 @@ fn uninstall_service(home: &Path) -> Result<(), String> {
         let removed = remove_file(&home.join(UNIT));
         let _ = run("systemctl", &["--user", "daemon-reload"]);
         removed.map(|_| ())
-    }
-}
-
-/// Sets up the check that restarts the daemon every 5 minutes when it is
-/// down. On Linux and macOS that is a cron entry; on Windows there is no
-/// cron, so the check is not set up automatically there. Returns the
-/// sentence for the install report.
-fn install_watchdog(exe: &Path) -> Result<String, String> {
-    #[cfg(unix)]
-    {
-        let line = watchdog_cron_line(exe);
-        let crontab = match read_crontab()? {
-            Crontab::Missing => return Err(no_crontab_program()),
-            Crontab::Empty => String::new(),
-            Crontab::Present(text) => text,
-        };
-        if let Some(next) = with_watchdog(&crontab, &line) {
-            write_crontab(&next)?;
-        }
-        Ok(if cron_runs(&crate::snapshot()) {
-            "A cron entry checks every 5 minutes and restarts the daemon when it is down".into()
-        } else {
-            "A cron entry restarts the daemon when it is down, but no cron daemon runs on this machine now: \
-             the entry has no effect until cron runs, and the daemon does not start again at login"
-                .into()
-        })
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = exe;
-        Err("the periodic check is not set up automatically on Windows yet".into())
-    }
-}
-
-/// Removes the check that install set up. Returns true when there was one.
-fn uninstall_watchdog() -> Result<bool, String> {
-    #[cfg(unix)]
-    {
-        // A crontab that cannot be read has no entry of install: install reads it first.
-        let Ok(Crontab::Present(crontab)) = read_crontab() else { return Ok(false) };
-        match without_watchdog(&crontab) {
-            None => Ok(false),
-            Some(next) => write_crontab(&next).map(|()| true),
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        Ok(false)
-    }
-}
-
-/// The `watchdog:` line that `fullstop status` prints for a daemon that
-/// install started detached. On a machine where a service restarts the daemon
-/// there is no entry on purpose, and `status` prints no line.
-#[cfg(unix)]
-fn watchdog_line(crontab: &Crontab, cron_runs: bool) -> String {
-    let text = match crontab {
-        Crontab::Missing => return "watchdog: no `crontab` program on this machine, so no periodic check is set up".to_string(),
-        Crontab::Empty => return NO_CRON_ENTRY.to_string(),
-        Crontab::Present(text) => text,
-    };
-    // The marker alone is no entry: it is the comment above one. Any other
-    // watchdog line is the entry: install replaces it on re-install, so
-    // status counts it the same way, whatever binary it names.
-    let has_entry = text.lines().any(|l| is_watchdog_line(l) && !l.trim_start().starts_with('#'));
-    if !has_entry {
-        return NO_CRON_ENTRY.to_string();
-    }
-    if cron_runs {
-        "watchdog: a cron entry checks every 5 minutes and restarts the daemon when it is down".to_string()
-    } else {
-        "watchdog: a cron entry exists, but no cron daemon runs, so it has no effect until cron runs".to_string()
-    }
-}
-
-#[cfg(unix)]
-const NO_CRON_ENTRY: &str = "watchdog: no cron entry. Run `fullstop install` to add it";
-
-/// The `watchdog:` line for `fullstop status`, or `None` on Windows, where
-/// the check is not set up automatically. `procs` is the process list.
-pub fn watchdog_state(procs: &[crate::Proc]) -> Option<String> {
-    #[cfg(unix)]
-    {
-        let line = match read_crontab() {
-            Ok(crontab) => watchdog_line(&crontab, cron_runs(procs)),
-            Err(error) => format!("watchdog: the crontab could not be read ({error})"),
-        };
-        Some(line)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = procs;
-        None
     }
 }
 
@@ -974,79 +735,5 @@ mod tests {
         assert!(error.contains("Add this to /home/x/AGENTS.md by hand:"));
         assert!(error.contains("/bin/fullstop status"));
         assert!(error.contains("## fullstop\n"));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn watchdog_cron_entry_round_trip() {
-        let exe = Path::new("/home/x/.local/bin/fullstop");
-        let line = watchdog_cron_line(exe);
-        assert!(line.starts_with("*/5 * * * * pgrep -u \"$(id -u)\" -f '[f]ullstop watch'"));
-        assert!(line.contains("\"/home/x/.local/bin/fullstop\" watch"));
-        assert!(line.contains(">> \"/home/x/.local/bin/fullstop.log\" 2>&1 &"));
-        // cron ends the command at a `%` that has no backslash.
-        assert!(watchdog_cron_line(Path::new("/opt/100%/fullstop")).contains("\"/opt/100\\%/fullstop\" watch"));
-
-        // No entry yet: it is appended with its marker.
-        let next = with_watchdog("", &line).unwrap();
-        assert_eq!(next, format!("{WATCHDOG_MARKER}\n{line}\n"));
-        // Already there: nothing changes.
-        assert_eq!(with_watchdog(&next, &line), None);
-        // The binary moved: the entry is updated, not duplicated.
-        let moved = watchdog_cron_line(Path::new("/opt/fullstop"));
-        let updated = with_watchdog(&next, &moved).unwrap();
-        assert_eq!(updated, format!("{WATCHDOG_MARKER}\n{moved}\n"));
-        // A job of the user is kept, also when the crontab has no last newline.
-        let kept = "0 0 * * * /usr/bin/backup";
-        let appended = with_watchdog(kept, &line).unwrap();
-        assert_eq!(appended, format!("{kept}\n{WATCHDOG_MARKER}\n{line}\n"));
-        // A line that the user put between the marker and the entry is kept,
-        // and no old entry stays.
-        let edited = format!("{WATCHDOG_MARKER}\n{kept}\n{moved}\n");
-        assert_eq!(with_watchdog(&edited, &line).unwrap(), format!("{kept}\n{WATCHDOG_MARKER}\n{line}\n"));
-        assert_eq!(without_watchdog(&edited).unwrap(), format!("{kept}\n"));
-        // An entry that the user added by hand, with no marker, is an entry too.
-        let by_hand = format!("{kept}\n{line}\n");
-        assert_eq!(with_watchdog(&by_hand, &line).unwrap(), format!("{kept}\n{WATCHDOG_MARKER}\n{line}\n"));
-        assert_eq!(without_watchdog(&by_hand).unwrap(), format!("{kept}\n"));
-        // A comment of the user that names the pattern is not an entry.
-        assert_eq!(without_watchdog("# see '[f]ullstop watch' in the README\n"), None);
-        // Uninstall removes the marker and the entry, and nothing else.
-        let removed = without_watchdog(&format!("{kept}\n{next}")).unwrap();
-        assert_eq!(removed, format!("{kept}\n"));
-        assert_eq!(without_watchdog(&removed), None);
-        // The entry alone: the crontab is empty after uninstall.
-        assert_eq!(without_watchdog(&next).unwrap(), "");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn watchdog_state_line() {
-        // No crontab program at all, and a crontab with no entry.
-        assert_eq!(
-            watchdog_line(&Crontab::Missing, true),
-            "watchdog: no `crontab` program on this machine, so no periodic check is set up"
-        );
-        assert_eq!(watchdog_line(&Crontab::Empty, true), NO_CRON_ENTRY);
-        assert_eq!(
-            watchdog_line(&Crontab::Present("0 5 * * * backup\n".into()), true),
-            NO_CRON_ENTRY
-        );
-        // The marker alone is no entry.
-        assert_eq!(
-            watchdog_line(&Crontab::Present(format!("{WATCHDOG_MARKER}\n")), true),
-            NO_CRON_ENTRY
-        );
-        // The entry, with cron running and without.
-        let exe = Path::new("/home/user/.local/bin/fullstop");
-        let present = Crontab::Present(format!("{WATCHDOG_MARKER}\n{}\n", watchdog_cron_line(exe)));
-        assert_eq!(
-            watchdog_line(&present, true),
-            "watchdog: a cron entry checks every 5 minutes and restarts the daemon when it is down"
-        );
-        assert_eq!(
-            watchdog_line(&present, false),
-            "watchdog: a cron entry exists, but no cron daemon runs, so it has no effect until cron runs"
-        );
     }
 }
