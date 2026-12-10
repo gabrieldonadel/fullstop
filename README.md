@@ -93,6 +93,8 @@ A detached daemon does not survive a reboot. When install starts the daemon deta
 
 Install writes the entry with the path of the installed binary. The `-u` counts only this user's daemons, and the `[f]` keeps the pattern from matching the cron line itself. A check every 5 minutes costs one `pgrep` per check and does nothing while the daemon runs. The entry needs a cron daemon that runs: when there is none, install says so. `fullstop uninstall` removes the entry, and so does a later `fullstop install` that can start the service.
 
+The entry lives in the system crontab, so it does not survive a machine whose system image is replaced: a new image has no `cron` package and no crontab, and the daemon is gone too. Re-running `fullstop install` restores the entry when cron is there; when it is not, install says so and names the package to install. `fullstop status` shows a `watchdog:` line for a daemon that runs, so a missing entry is visible instead of silent. On a machine like that, the daemon also needs a supervisor outside the system image — for example in the home directory — to come back after a replacement; the cron entry only restarts a daemon on a machine that stays up.
+
 On Windows, install does not set up the check yet. If you set up a check of your own in another way, remove it before uninstalling. Otherwise it restarts a daemon with no hooks or rules, which still freezes commands on a low disk.
 
 ## Commands

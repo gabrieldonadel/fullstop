@@ -582,27 +582,48 @@ fn run(program: &str, args: &[&str]) -> Result<(), String> {
     Err(format!("`{program} {}` failed: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim()))
 }
 
-/// The user's crontab, or `None` when there is no `crontab` program or no
-/// crontab yet. Other failures are errors: overwriting a crontab that could
-/// not be read would delete the user's jobs.
+/// What `crontab -l` found. `Missing` and `Empty` differ: with no `crontab`
+/// program there is no check to set up, while an empty crontab takes one.
 #[cfg(unix)]
-fn read_crontab() -> Result<Option<String>, String> {
+enum Crontab {
+    Missing,
+    Empty,
+    Present(String),
+}
+
+/// The user's crontab. Other failures are errors: overwriting a crontab that
+/// could not be read would delete the user's jobs.
+#[cfg(unix)]
+fn read_crontab() -> Result<Crontab, String> {
     // LC_ALL=C: the "no crontab" message must be the English one.
     let out = match Command::new("crontab").arg("-l").env("LC_ALL", "C").output() {
         Ok(out) => out,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Crontab::Missing),
         Err(e) => return Err(format!("cannot run crontab: {e}")),
     };
     if out.status.success() {
         // Not a lossy conversion: the text goes back into the crontab, and a
         // replaced byte would change a job of the user.
-        return String::from_utf8(out.stdout).map(Some).map_err(|_| "the crontab is not valid UTF-8, so it was not changed".into());
+        return String::from_utf8(out.stdout)
+            .map(Crontab::Present)
+            .map_err(|_| "the crontab is not valid UTF-8, so it was not changed".into());
     }
     let error = String::from_utf8_lossy(&out.stderr);
     if error.contains("no crontab") {
-        return Ok(None);
+        return Ok(Crontab::Empty);
     }
     Err(format!("`crontab -l` failed: {}", error.trim()))
+}
+
+/// The fix when there is no `crontab` program: install cron, then run
+/// `fullstop install` again so that it sets the check up.
+#[cfg(unix)]
+fn no_crontab_program() -> String {
+    if cfg!(target_os = "macos") {
+        "there is no `crontab` program on this machine; cron comes with macOS, so check that it has not been removed, then run `fullstop install` again".to_string()
+    } else {
+        "there is no `crontab` program on this machine; install the `cron` package with your system package manager (for example `apt-get install cron` on Debian/Ubuntu) and run `fullstop install` again".to_string()
+    }
 }
 
 #[cfg(unix)]
@@ -617,7 +638,7 @@ fn write_crontab(text: &str) -> Result<(), String> {
         .spawn()
         .map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
-                "there is no `crontab` program on this machine".to_string()
+                no_crontab_program()
             } else {
                 format!("cannot run crontab: {e}")
             }
@@ -750,7 +771,11 @@ fn install_watchdog(exe: &Path) -> Result<String, String> {
     #[cfg(unix)]
     {
         let line = watchdog_cron_line(exe);
-        let crontab = read_crontab()?.unwrap_or_default();
+        let crontab = match read_crontab()? {
+            Crontab::Missing => return Err(no_crontab_program()),
+            Crontab::Empty => String::new(),
+            Crontab::Present(text) => text,
+        };
         if let Some(next) = with_watchdog(&crontab, &line) {
             write_crontab(&next)?;
         }
@@ -774,7 +799,7 @@ fn uninstall_watchdog() -> Result<bool, String> {
     #[cfg(unix)]
     {
         // A crontab that cannot be read has no entry of install: install reads it first.
-        let Ok(Some(crontab)) = read_crontab() else { return Ok(false) };
+        let Ok(Crontab::Present(crontab)) = read_crontab() else { return Ok(false) };
         match without_watchdog(&crontab) {
             None => Ok(false),
             Some(next) => write_crontab(&next).map(|()| true),
@@ -783,6 +808,48 @@ fn uninstall_watchdog() -> Result<bool, String> {
     #[cfg(not(unix))]
     {
         Ok(false)
+    }
+}
+
+/// The `watchdog:` line `fullstop status` prints for a daemon that runs.
+/// The line states what the periodic check is, not what to do about it: on
+/// a machine where the service restarts the daemon there is deliberately no
+/// entry, so "no cron entry" is a fact there, not a fault.
+#[cfg(unix)]
+fn watchdog_line(crontab: &Crontab, cron_runs: bool) -> String {
+    let text = match crontab {
+        Crontab::Missing => return "watchdog: no `crontab` program on this machine, so no periodic check is set up".to_string(),
+        Crontab::Empty => return "watchdog: no cron entry".to_string(),
+        Crontab::Present(text) => text,
+    };
+    // The marker alone is no entry: it is the comment above one. Any other
+    // watchdog line is the entry: install replaces it on re-install, so
+    // status counts it the same way, whatever binary it names.
+    let has_entry = text.lines().any(|l| is_watchdog_line(l) && !l.trim_start().starts_with('#'));
+    if !has_entry {
+        return "watchdog: no cron entry".to_string();
+    }
+    if cron_runs {
+        "watchdog: a cron entry checks every 5 minutes and restarts the daemon when it is down".to_string()
+    } else {
+        "watchdog: a cron entry exists, but no cron daemon runs, so it has no effect until cron runs".to_string()
+    }
+}
+
+/// The `watchdog:` line for `fullstop status`, or `None` on Windows, where
+/// the check is not set up automatically.
+pub fn watchdog_state() -> Option<String> {
+    #[cfg(unix)]
+    {
+        let line = match read_crontab() {
+            Ok(crontab) => watchdog_line(&crontab, cron_runs()),
+            Err(error) => format!("watchdog: the crontab could not be read ({error})"),
+        };
+        Some(line)
+    }
+    #[cfg(not(unix))]
+    {
+        None
     }
 }
 
@@ -936,5 +1003,36 @@ mod tests {
         assert_eq!(without_watchdog(&removed), None);
         // The entry alone: the crontab is empty after uninstall.
         assert_eq!(without_watchdog(&next).unwrap(), "");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn watchdog_state_line() {
+        // No crontab program at all, and a crontab with no entry.
+        assert_eq!(
+            watchdog_line(&Crontab::Missing, true),
+            "watchdog: no `crontab` program on this machine, so no periodic check is set up"
+        );
+        assert_eq!(watchdog_line(&Crontab::Empty, true), "watchdog: no cron entry");
+        assert_eq!(
+            watchdog_line(&Crontab::Present("0 5 * * * backup\n".into()), true),
+            "watchdog: no cron entry"
+        );
+        // The marker alone is no entry.
+        assert_eq!(
+            watchdog_line(&Crontab::Present(format!("{WATCHDOG_MARKER}\n")), true),
+            "watchdog: no cron entry"
+        );
+        // The entry, with cron running and without.
+        let exe = Path::new("/home/user/.local/bin/fullstop");
+        let present = Crontab::Present(format!("{WATCHDOG_MARKER}\n{}\n", watchdog_cron_line(exe)));
+        assert_eq!(
+            watchdog_line(&present, true),
+            "watchdog: a cron entry checks every 5 minutes and restarts the daemon when it is down"
+        );
+        assert_eq!(
+            watchdog_line(&present, false),
+            "watchdog: a cron entry exists, but no cron daemon runs, so it has no effect until cron runs"
+        );
     }
 }

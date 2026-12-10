@@ -42,7 +42,7 @@ Then run the binary that the installer printed, with `status`:
 ~/.local/bin/fullstop status
 ```
 
-The output must start with `fullstop: OK` or `fullstop: LOW DISK`, and it must have a line `daemon: running (pid N)`. If that line says `daemon: not running`, the disk is not guarded: run `fullstop install` again and show the `daemon` line to the user.
+The output must start with `fullstop: OK` or `fullstop: LOW DISK`, and it must have a line `daemon: running (pid N)`. If that line says `daemon: not running`, the disk is not guarded: run `fullstop install` again and show the `daemon` line to the user. Under it, a `watchdog:` line says whether the periodic check is set up now. If it says there is no cron entry or no `crontab` program, show that to the user too: the daemon runs, but nothing restarts it when it stops.
 
 ## 3. Tell the user
 
