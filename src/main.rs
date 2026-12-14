@@ -1037,6 +1037,53 @@ fn status_text(cfg: &Cfg, free: u64, list_always: bool, daemon: Option<u32>, sug
     )
 }
 
+/// Memory of the macOS file event daemon. A known macOS bug makes it grow to
+/// gigabytes, and then file watchers of dev servers and builds stop.
+/// A user cannot read the memory of this root process, but `top` is setuid
+/// root, and its MEM column is the physical footprint.
+/// ponytail: detection only, a restart needs root. A root LaunchDaemon that
+/// restarts it: https://gist.github.com/kitten/3332da024a4db88643bd024789001dd7
+#[cfg(target_os = "macos")]
+fn fseventsd_memory() -> Option<u64> {
+    let mut top = std::process::Command::new("/usr/bin/top");
+    top.args(["-l", "1", "-stats", "command,mem"]);
+    let out = output_with_limit(&mut top, Duration::from_secs(10))?;
+    out.lines().find_map(|line| match line.split_whitespace().collect::<Vec<_>>()[..] {
+        ["fseventsd", mem] => top_size(mem),
+        _ => None,
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn fseventsd_memory() -> Option<u64> {
+    None
+}
+
+/// A size of `top`, such as `46M`, `81G` or `512K+`.
+fn top_size(text: &str) -> Option<u64> {
+    let text = text.trim_end_matches(['+', '-']);
+    let shift = match text.chars().last()? {
+        'B' => 0,
+        'K' => 10,
+        'M' => 20,
+        'G' => 30,
+        'T' => 40,
+        _ => return None,
+    };
+    let number: u64 = text[..text.len() - 1].parse().ok()?;
+    Some(number << shift)
+}
+
+/// A warning above 2 GiB, the limit of the gist above.
+fn fseventsd_warning(memory: Option<u64>) -> Option<String> {
+    let memory = memory.filter(|&b| b > 2 * GB)?;
+    Some(format!(
+        "fseventsd: uses {} of memory. File watchers can stop. Restart it (file events stop for a moment):\n  \
+         sudo launchctl kickstart -k system/com.apple.fseventsd",
+        gb(memory)
+    ))
+}
+
 // ---------- hook ----------
 
 /// Commands that stay permitted while the disk is low.
@@ -1187,6 +1234,9 @@ fn main() -> ExitCode {
         Some("status") => {
             let list = args.contains(&"--list".to_string());
             println!("{}", status_text(&cfg, free(&cfg), list, running_daemon(), || suggestion_text(&cfg)));
+            if let Some(line) = fseventsd_warning(fseventsd_memory()) {
+                println!("{line}");
+            }
         }
         Some("resume") => resume(&cfg),
         Some("hook") => return hook(&cfg),
@@ -1443,6 +1493,17 @@ mod tests {
         let low = status_text(&cfg, GB, false, Some(7), list);
         assert!(low.starts_with("fullstop: LOW DISK"));
         assert!(low.contains("Work then continues automatically.\ndaemon: running (pid 7)\nthe list"));
+    }
+
+    #[test]
+    fn warns_about_a_large_fseventsd() {
+        assert_eq!(fseventsd_warning(None), None);
+        assert_eq!(fseventsd_warning(Some(2 * GB)), None);
+        assert!(fseventsd_warning(Some(3 * GB)).unwrap().contains("kickstart -k system/com.apple.fseventsd"));
+        assert_eq!(top_size("46M"), Some(46 << 20));
+        assert_eq!(top_size("81G+"), Some(81 * GB));
+        assert_eq!(top_size("512K-"), Some(512 << 10));
+        assert_eq!(top_size("N/A"), None);
     }
 
     #[test]
