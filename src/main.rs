@@ -637,11 +637,10 @@ fn resume(cfg: &Cfg) {
 // ---------- suggestions ----------
 
 /// Caches that tools create again when they are missing. Relative to the home directory.
-const HOME_CACHES: [&str; 17] = [
+const HOME_CACHES: [&str; 14] = [
     ".npm/_cacache",
     ".cache",
     ".bun/install/cache",
-    ".pnpm-store",
     ".yarn/berry/cache",
     ".gradle/caches",
     ".m2/repository",
@@ -650,11 +649,18 @@ const HOME_CACHES: [&str; 17] = [
     "Library/Developer/Xcode/DerivedData",
     "Library/Developer/CoreSimulator/Caches",
     "Library/Developer/Xcode/iOS DeviceSupport",
-    "Library/pnpm/store",
     "AppData/Local/npm-cache",
     "AppData/Local/pip/Cache",
-    "AppData/Local/pnpm/store",
     "AppData/Local/Temp",
+];
+/// pnpm stores, relative to the home directory. Active packages share disk blocks
+/// with `node_modules` (hard links, or Copy-on-Write clones on APFS), so `rm -rf`
+/// frees only unused packages and breaks sharing for new installs and worktrees.
+const PNPM_STORES: [&str; 4] = [
+    ".pnpm-store",
+    ".local/share/pnpm/store",
+    "Library/pnpm/store",
+    "AppData/Local/pnpm/store",
 ];
 /// Trash directories, relative to the home directory. The command deletes the content.
 // ponytail: no Windows Recycle Bin. It needs `Clear-RecycleBin`; add it if Windows machines use the bin.
@@ -723,6 +729,31 @@ fn delete_command(path: &Path, content_only: bool) -> String {
     }
     let slash = if content_only { "\\" } else { "" };
     format!("Remove-Item -Recurse -Force \"{}{slash}{star}\"", path.replace('/', "\\"))
+}
+
+/// The command that prunes unreferenced packages from one pnpm store.
+fn pnpm_prune_command(path: &Path) -> String {
+    if cfg!(windows) && env::var_os("MSYSTEM").is_some() {
+        return format!("pnpm store prune --store-dir \"{}\"", path.display().to_string().replace('\\', "/"));
+    }
+    format!("pnpm store prune --store-dir {}", quote(path))
+}
+
+/// Fixed cache and package-store candidates below `home`: (path, command, note).
+fn home_cache_actions(home: &Path) -> Vec<(PathBuf, String, &'static str)> {
+    let caches = HOME_CACHES.into_iter().map(|c| {
+        let cache = home.join(c);
+        // The temporary folder itself must stay. Only its content goes.
+        let content_only = cache.ends_with("Temp");
+        let action = delete_command(&cache, content_only);
+        (cache, action, "cache")
+    });
+    let stores = PNPM_STORES.into_iter().map(|s| {
+        let store = home.join(s);
+        let action = pnpm_prune_command(&store);
+        (store, action, "pnpm store, shared with node_modules; do not rm -rf")
+    });
+    caches.chain(stores).collect()
 }
 
 fn dir_size(path: &Path) -> u64 {
@@ -904,10 +935,8 @@ fn scan(results: std::sync::mpsc::Sender<Suggestion>) {
         });
     }
     let home = home();
-    for cache in HOME_CACHES.iter().map(|c| home.join(c)) {
-        // The temporary folder itself must stay. Only its content goes.
-        let content_only = cache.ends_with("Temp");
-        measure(&results, cache.clone(), delete_command(&cache, content_only), "cache".into(), true);
+    for (cache, action, note) in home_cache_actions(&home) {
+        measure(&results, cache, action, note.into(), true);
     }
     for trash in TRASH.map(|t| home.join(t)) {
         measure(&results, trash.clone(), delete_command(&trash, true), "trash".into(), true);
@@ -1523,5 +1552,19 @@ mod tests {
         let procs = [owned(10, "501"), owned(12, "502"), owned(99, "502")];
         assert_eq!(daemon_pids_in(&procs, me), [12]);
         assert_eq!(daemon_pids_in(&[], me), Vec::<u32>::new());
+    }
+
+    #[test]
+    fn suggests_pruning_pnpm_stores_instead_of_deleting_them() {
+        let home = Path::new("/Users/Jane Doe");
+        let actions = home_cache_actions(home);
+        for rel in [".pnpm-store", ".local/share/pnpm/store", "Library/pnpm/store", "AppData/Local/pnpm/store"] {
+            let expected_path = home.join(rel);
+            let (_, action, note) = actions.iter().find(|(p, _, _)| p == &expected_path).expect(rel);
+            assert!(action.starts_with("pnpm store prune --store-dir "), "{rel}: {action}");
+            assert!(!action.contains("rm -rf") && !action.contains("Remove-Item"), "{rel}: {action}");
+            assert!(is_cleanup(action), "{action}");
+            assert!(note.contains("pnpm store"), "{note}");
+        }
     }
 }
